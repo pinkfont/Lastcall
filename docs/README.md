@@ -75,6 +75,10 @@ REST API (`/d2l/api/...`) with your logged-in session, so Lastcall does too:
 - Quizzes: the attempts API is blocked for students, so Lastcall reads each course's
   **Quiz List page** (the page you see in POLITEMall, which shows "1 / Unlimited"
   attempts per quiz), falling back to a quiz's summary page ("Completed - 1").
+- E-learning (SCORM packages, readings and other course content): ticked when
+  POLITEMall's own completion tracking lists them under
+  `/content/myItems/completions/`. Content the lecturer set to "no completion
+  tracking" can't be detected and stays for you to tick.
 - Folder IDs come from the feed's submission links; for links without one, the
   assignment is matched by name within its course.
 - Assignments from the last 14 days are checked (matching History). If you undo an

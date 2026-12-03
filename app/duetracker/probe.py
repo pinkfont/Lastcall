@@ -35,6 +35,36 @@ def _enrolled(client) -> list[dict]:
         bookmark = paging.get("Bookmark")
 
 
+def content_section(client) -> list[str]:
+    """What POLITEMall's content-completion API shows for each current course."""
+    from datetime import datetime, timezone
+    from .courses import current_courses
+    lines = ["", "== 3. Content items (e-learning) and what POLITEMall counts as completed =="]
+    try:
+        courses = current_courses(client, set(), datetime.now(timezone.utc), {})
+    except Exception as exc:
+        return lines + [f"could not list courses: {exc.__class__.__name__}: {exc}"]
+    for course in courses:
+        ou, name = course["id"], course["name"]
+        try:
+            items = client.content_items(ou, completed=False)
+            done = client.content_items(ou, completed=True)
+        except Exception as exc:
+            lines.append(f"{name}: error {exc.__class__.__name__}: {exc}")
+            continue
+        if items is None and done is None:
+            lines.append(f"{name}: not readable")
+            continue
+        lines.append(f"{name}: {len(items or [])} scheduled, {len(done or [])} completed")
+        for it in (items or [])[:25]:
+            lines.append("   - " + json.dumps({k: it.get(k) for k in (
+                "ItemName", "ItemType", "ActivityType", "CompletionType", "DueDate", "DateCompleted")},
+                ensure_ascii=False))
+        for it in (done or [])[:25]:
+            lines.append("   ✓ " + json.dumps({k: it.get(k) for k in ("ItemName", "DateCompleted")}, ensure_ascii=False))
+    return lines
+
+
 def run_probe(client, quiz_course: str = "C206", quiz_name: str = "DevOps Essentials") -> str:
     lines = ["== 1. Semester info per course =="]
     target_ou = None
@@ -59,6 +89,7 @@ def run_probe(client, quiz_course: str = "C206", quiz_name: str = "DevOps Essent
             "parents": parent_info,
         }, ensure_ascii=False))
 
+    lines += content_section(client)
     lines += ["", f"== 2. Quiz pages ({quiz_course} / {quiz_name}) =="]
     if target_ou is None:
         lines.append(f"Course {quiz_course} not found")

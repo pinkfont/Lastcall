@@ -111,3 +111,36 @@ def test_old_database_is_upgraded(tmp_path):
     row = s.conn.execute("SELECT done_source FROM deliverables").fetchone()
     assert row["done_source"] == "manual"
     s.close()
+
+
+class FakeContent(FakePolitemall):
+    def __init__(self, completed_names, readable=True):
+        super().__init__({})
+        self.completed_names, self.readable = completed_names, readable
+
+    def has_completed_content(self, ou, title):
+        self.calls.append(("content", ou, title))
+        return title in self.completed_names if self.readable else None
+
+
+def _elearning(store, title):
+    uid = store.ensure_user("me", "x")
+    store.sync(uid, [item("el-1", title, f"{BASE}/le/calendar/333/event/9/detailsview?ou=333#9",
+                          kind="elearning")], datetime(2026, 11, 1, tzinfo=SGT))
+    return uid
+
+
+def test_ticks_completed_elearning(store):
+    uid = _elearning(store, "L15 OOP SCORM e-learning")
+    client = FakeContent({"L15 OOP SCORM e-learning"})
+    result = check_submissions(store, uid, client, datetime(2026, 11, 10, tzinfo=SGT))
+    assert result.marked == ["C999 L15 OOP SCORM e-learning"]
+    assert ("content", 333, "L15 OOP SCORM e-learning") in client.calls
+
+
+def test_elearning_not_completed_or_unreadable_stays_open(store):
+    uid = _elearning(store, "L15 OOP SCORM e-learning")
+    now = datetime(2026, 11, 10, tzinfo=SGT)
+    assert check_submissions(store, uid, FakeContent(set()), now).marked == []
+    result = check_submissions(store, uid, FakeContent(set(), readable=False), now)
+    assert result.marked == [] and result.unknown == 1

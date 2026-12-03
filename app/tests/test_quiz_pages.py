@@ -46,3 +46,20 @@ def test_quiz_without_a_count_is_not_guessed():
 
 def test_summary_page_fallback():
     assert int(COMPLETED_RE.search(SUMMARY).group(1)) == 1
+
+
+def test_content_completion_reads_myitems_pages():
+    from duetracker.politemall_api import SubmissionClient
+    client = SubmissionClient.__new__(SubmissionClient)
+    client._le_version, client._content_cache = "1.80", {}
+    pages = {
+        "/d2l/api/le/1.80/content/myItems/completions/?orgUnitIdsCSV=7": {
+            "Objects": [{"ItemName": "L15 OOP SCORM e-learning", "DateCompleted": "2026-12-01T10:00:00Z"}],
+            "Next": "https://x/d2l/api/le/1.80/content/myItems/completions/?orgUnitIdsCSV=7&bookmark=2"},
+        "/d2l/api/le/1.80/content/myItems/completions/?orgUnitIdsCSV=7&bookmark=2": {
+            "Objects": [{"ItemName": "Reading 2", "DateCompleted": None}], "Next": None},
+    }
+    client._get = lambda path: pages.get(path)
+    assert client.has_completed_content(7, "L15 OOP SCORM e-Learning") is True
+    assert client.has_completed_content(7, "Reading 2") is False
+    assert client.has_completed_content(8, "anything") is None  # not readable

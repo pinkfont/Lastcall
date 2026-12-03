@@ -185,6 +185,7 @@ class SubmissionClient:
         self.state_file = Path(session_dir) / "state.json"
         self._folders_cache: dict[int, list[dict]] = {}
         self._quiz_cache: dict[int, list[dict]] = {}
+        self._content_cache: dict[int, set[str] | None] = {}
         self._attempt_cache: dict[int, dict[str, int] | None] = {}
         self._le_version: str | None = None
 
@@ -290,6 +291,43 @@ class SubmissionClient:
                     path = None
             self._quiz_cache[ou] = out
         return self._quiz_cache[ou]
+
+    def _list_pages(self, path: str) -> list[dict] | None:
+        """Follow an ObjectListPage ({Objects, Next}). None if POLITEMall won't show it."""
+        out = []
+        while path:
+            try:
+                page = self._get(path)
+            except SessionExpired:  # blocked routes come back as a login page
+                return None
+            if page is None:
+                return None
+            out += page.get("Objects", []) if isinstance(page, dict) else []
+            nxt = page.get("Next") if isinstance(page, dict) else None
+            if nxt:
+                parts = urlsplit(nxt)
+                path = parts.path + (f"?{parts.query}" if parts.query else "")
+            else:
+                path = None
+        return out
+
+    def content_items(self, ou: int, completed: bool) -> list[dict] | None:
+        """Your scheduled course content (e-learning, SCORM packages, readings...).
+        completed=True: only what POLITEMall counts as done by you."""
+        route = "myItems/completions/" if completed else "myItems/"
+        return self._list_pages(f"/d2l/api/le/{self._le_version}/content/{route}?orgUnitIdsCSV={ou}")
+
+    def has_completed_content(self, ou: int, title: str) -> bool | None:
+        """True if POLITEMall marks this content item as completed by you,
+        False if not, None if it won't say."""
+        if ou not in self._content_cache:
+            done = self.content_items(ou, completed=True)
+            self._content_cache[ou] = (None if done is None else
+                                       {_normalise(i.get("ItemName", "")) for i in done if i.get("DateCompleted")})
+        names = self._content_cache[ou]
+        if names is None:
+            return None
+        return _normalise(title) in names
 
     def folders(self, ou: int) -> list[dict]:
         return self._folders(ou)

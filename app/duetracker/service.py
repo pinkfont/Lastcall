@@ -29,6 +29,7 @@ class SubmissionSource(Protocol):
     def has_submitted(self, ou: int, db: int) -> bool | None: ...
     def find_quiz_id(self, ou: int, title: str) -> int | None: ...
     def has_completed_quiz(self, ou: int, quiz_id: int) -> bool | None: ...
+    def has_completed_content(self, ou: int, title: str) -> bool | None: ...
 
 
 @dataclass
@@ -45,11 +46,18 @@ class AutoDoneResult:
 
 def check_submissions(store: Store, user_id: int, client: SubmissionSource,
                       now: datetime) -> AutoDoneResult:
-    """Mark assignments done when POLITEMall shows a submission for them."""
+    """Mark work done when POLITEMall shows it: a submission, a quiz attempt, or completed content."""
     result = AutoDoneResult()
     for row in store.assignments_to_check(user_id, now - LOOKBACK):
         ou, db = ids_from_link(row["link"])
-        if row["kind"] == "quiz":
+        if row["kind"] not in ("assignment", "quiz"):
+            # e-learning / SCORM / other content: POLITEMall's own completion tracking
+            if ou is None:
+                result.unknown += 1
+                continue
+            item_id, title = ou, row["title"]
+            check = lambda course, _id, title=title: client.has_completed_content(course, title)  # noqa: E731
+        elif row["kind"] == "quiz":
             item_id = quiz_id_from_link(row["link"])
             if ou is not None and item_id is None:
                 item_id = client.find_quiz_id(ou, row["title"])

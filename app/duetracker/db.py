@@ -249,10 +249,10 @@ class Store:
 
 
     def assignments_to_check(self, user_id: int, since: datetime) -> list[sqlite3.Row]:
-        """Not-done assignments due after `since` (includes recently overdue ones)."""
+        """Not-done work due after `since` (includes recently overdue ones)."""
         return self.conn.execute(
             f"""SELECT * FROM deliverables
-               WHERE user_id = ? AND kind IN ('assignment', 'quiz') AND done = 0 AND removed = 0
+               WHERE user_id = ? AND kind IN ('assignment', 'quiz', 'elearning', 'peer_evaluation', 'other') AND done = 0 AND removed = 0
                  AND {FOLLOWED}
                  AND COALESCE(done_source, '') != 'user_undo'
                  AND due_at >= ?
