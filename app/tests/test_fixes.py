@@ -41,18 +41,24 @@ def test_old_submitted_work_is_ticked_off(store):
     assert result.marked == ["C999 Week 2"]
 
 
-# 2. Only assignments can be ❌; quizzes etc. are "not tracked"
+# 2. Auto-checked kinds can be ❌; others are "not checked"
 def test_history_labels():
     rows = [{"module": "C1", "title": "A", "kind": "assignment", "done": False,
              "due_at": "2026-11-20T23:59:59+08:00"},
             {"module": "C1", "title": "Q", "kind": "quiz", "done": False,
              "due_at": "2026-11-20T23:59:59+08:00"},
             {"module": "C1", "title": "E", "kind": "elearning", "done": False,
-             "due_at": "2026-11-20T23:59:59+08:00"}]
+             "due_at": "2026-11-20T23:59:59+08:00"},
+            {"module": "C1", "title": "D", "kind": "discussion", "done": False,
+             "due_at": "2026-11-20T23:59:59+08:00"},
+            {"module": "C1", "title": "N", "kind": "quiz", "done": True, "done_source": "auto",
+             "date_kind": "none", "due_at": "9999-12-31T23:59:59+00:00"}]
     text = history_list(rows, SGT)
     assert "❌ <b>C1</b> · A (incomplete)" in text
     assert "❌ <b>C1</b> · Q (incomplete)" in text          # quizzes are tracked now
-    assert "⚪ <b>C1</b> · E (not tracked)" in text
+    assert "❌ <b>C1</b> · E (incomplete)" in text          # e-learning is tracked now
+    assert "⚪ <b>C1</b> · D (not checked)" in text
+    assert "✅ <b>C1</b> · N (auto)\n      no deadline set" in text  # undated: no crash
 
 
 # 3. A slow command doesn't block the next one
@@ -329,3 +335,21 @@ def test_bot_warns_once_when_laptop_goes_quiet():
     api.last = datetime.now(SGT).isoformat()          # laptop back
     asyncio.run(bot.warn_if_login_expired())
     assert bot.warned_quiet is False
+
+
+
+def test_crash_replies_instead_of_silence():
+    sent = []
+
+    class Tg:
+        async def send(self, chat_id, text, markup=None):
+            sent.append((chat_id, text))
+
+    class BoomBot(Bot):
+        async def handle_update(self, update):
+            raise OverflowError("date value out of range")
+
+    bot = BoomBot(Tg(), api=None)
+    bot.owner = 42
+    asyncio.run(bot._handle_safely({"update_id": 1, "message": {"chat": {"id": 42}, "text": "/history"}}))
+    assert sent and sent[0][0] == 42 and "Something went wrong" in sent[0][1]

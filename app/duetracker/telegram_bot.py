@@ -248,7 +248,10 @@ def fmt_when(dt: datetime) -> str:
 
 
 def _due(item: dict, tz: ZoneInfo) -> datetime:
-    return datetime.fromisoformat(item["due_at"]).astimezone(tz)
+    due = datetime.fromisoformat(item["due_at"])
+    if due.year >= 9999:  # "no deadline" placeholder: converting it would overflow
+        return due
+    return due.astimezone(tz)
 
 
 def _name(item: dict) -> str:
@@ -285,17 +288,17 @@ def due_list(items: list[dict], days: int, tz: ZoneInfo, now: datetime,
 def history_list(items: list[dict], tz: ZoneInfo) -> str:
     if not items:
         return "🕘 Nothing completed or missed in the last 14 days."
-    lines = ["🕘 <b>Last 14 days</b>\n✅ done · ❌ not submitted · ⚪ not tracked (e-learning etc.: mark it yourself)"]
+    lines = ["🕘 <b>Last 14 days</b>\n✅ done · ❌ not done · ⚪ not checked automatically"]
     for item in items:
         due = _due(item, tz)
         if item["done"]:
             how = "auto" if item.get("done_source") == "auto" else "manual"
             when = "no deadline set" if item.get("date_kind") == "none" else f"due {due:%a %d %b}"
             lines.append(f"✅ {_name(item)} ({how})\n      {when}")
-        elif item.get("kind") in ("assignment", "quiz"):
+        elif item.get("kind") in ("assignment", "quiz", "elearning"):
             lines.append(f"❌ {_name(item)} (incomplete)\n      was due {due:%a %d %b}")
-        else:  # e-learning and peer evaluations aren't auto-checked
-            lines.append(f"⚪ {_name(item)} (not tracked)\n      was due {due:%a %d %b}")
+        else:  # discussions etc. aren't auto-checked
+            lines.append(f"⚪ {_name(item)} (not checked)\n      was due {due:%a %d %b}")
     return "\n\n".join(lines)
 
 
@@ -668,7 +671,15 @@ class Bot:
         try:
             await self.handle_update(update)
         except Exception as exc:
-            log.warning("error handling update: %s", exc)
+            log.exception("error handling update: %s", exc)
+            # Say so instead of going silent, so a bug never looks like "nothing happened".
+            chat = ((update.get("message") or (update.get("callback_query") or {}).get("message") or {})
+                    .get("chat") or {}).get("id")
+            if chat is not None and chat == self.owner:
+                try:
+                    await self.tg.send(chat, "⚠️ Something went wrong with that. Try again, or check the serve window for the error.", MENU)
+                except Exception:
+                    pass
 
     async def poll_loop(self) -> None:
         offset = None
