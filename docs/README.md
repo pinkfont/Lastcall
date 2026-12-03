@@ -44,6 +44,23 @@ POLITEMall calendar feed (.ics)
  politemall_api.py     your own login session → "has this been submitted?"
 ```
 
+### Beyond the calendar feed
+
+The feed only contains items that have a due date. Using your own login, Lastcall also
+reads your **current** courses directly. POLITEMall keeps old modules active forever and
+won't tell students which semester a course is in, so "current" means: calendar deadlines
+in the last 60 days, or opened in the last 3 weeks. Each user can switch modules on or off
+with `/modules` in Telegram; switched-off modules disappear from every list and alert.
+
+- assignment folders and **quizzes** missing from the calendar
+- items with **no due date but a closing date**, shown as "open until Sat 31 Jan"
+- items with **no dates at all**, listed under **📌 No deadline set** (in full in Due 30)
+- announcements mentioning deadlines, sent as **⚠️ Possible deadline** alerts
+
+Reference material ("For Reference", "Sample", "Template") is skipped. The first run is
+silent; after that, newly found items and announcements trigger alerts. `audit.bat`
+gives a read-only report of what Lastcall would otherwise miss.
+
 ### Automatic "done" detection
 
 The calendar feed says what's due but not whether you've handed it in. Students
@@ -53,11 +70,14 @@ REST API (`/d2l/api/...`) with your logged-in session, so Lastcall does too:
 - `login` opens a real browser; you sign in yourself (2FA included). Only the
   session cookies are saved locally (`.session/`, git-ignored). No password is stored.
 - On each sync (the scheduler's, `/sync` in Telegram, or `due`), a headless browser asks
-  `/dropbox/folders/{folderId}/submissions/mysubmissions/` for each upcoming
-  assignment and ticks it off if a submission exists (`done_source = 'auto'`).
+  `/dropbox/folders/{folderId}/submissions/mysubmissions/` for each assignment and ticks
+  it off if there's a submission (`done_source = 'auto'`).
+- Quizzes: the attempts API is blocked for students, so Lastcall reads each course's
+  **Quiz List page** (the page you see in POLITEMall, which shows "1 / Unlimited"
+  attempts per quiz), falling back to a quiz's summary page ("Completed - 1").
 - Folder IDs come from the feed's submission links; for links without one, the
   assignment is matched by name within its course.
-- Assignments from the last 30 days are checked (matching History). If you undo an
+- Assignments from the last 14 days are checked (matching History). If you undo an
   auto-tick, it stays undone.
 - If the session expires, deadlines keep syncing from the feed and you're told to
   log in again. Requests are GET-only, few per sync, and paced.
@@ -90,9 +110,12 @@ One backend for every client (Telegram bot, web app, CLI). Run it with
 | POST | `/deliverables/{id}/done` · `/undo` | Mark manually |
 | POST | `/sync` | Sync now (the scheduler also runs every `SYNC_INTERVAL_MINUTES`) |
 | POST | `/submissions` | Laptop reports submitted assignments by feed UID |
-| GET | `/history?days=30` | Completed, plus overdue items never done |
+| GET | `/history?days=14` | Completed, plus overdue items never done |
+| GET | `/undated` | Items with no deadline set |
+| GET · POST | `/announcements` · `/announcements/{id}/ack` | ⚠️ Possible-deadline alerts |
 | GET | `/pickers/complete` · `/pickers/undo` | Choices for the bot's pickers |
 | GET · PUT · DELETE | `/modules` · `/modules/{code}/alias` | List modules, rename, reset |
+| PUT · GET | `/modules/{code}/follow` · `/modules/prefs` | Switch a module on/off; read choices |
 | GET | `/notifications` | Pending alerts: new deadline, deadline moved, reminders |
 | POST | `/notifications/{id}/ack` | Mark an alert as delivered |
 
@@ -117,22 +140,27 @@ and are pushed to the server's `/submissions` endpoint when `API_URL` is set.
 A client of the REST API, using Telegram's Bot API directly (long polling, no extra
 framework). It starts automatically with `serve` when `TELEGRAM_BOT_TOKEN` is set.
 
-Menu buttons are pinned under the chat (and in Telegram's `/` menu):
+Four buttons are pinned under the chat; less-used actions are `/` commands, listed by
+**☰ More** and in Telegram's `/` menu:
 
-| Button | Does |
+| Button / command | Does |
 |---|---|
-| 📋 Due · 📅 Due 30 | Clean list for the next 7 / 30 days |
+| 📋 Due · 📅 Due 30 | Clean list for the next 7 / 30 days (Due 30 also lists 📌 items with no deadline) |
 | 🔄 Sync | Fetch from POLITEMall (and check submissions), then show the fresh list |
-| 🕘 History | Last 30 days: ✅ done (auto / manual) · ❌ not submitted · ⚪ not tracked (quizzes etc.) |
-| ✅ Mark complete · ↩️ Undo mark | Pick an item from a short list |
-| ✏️ Rename module | Show "Database" instead of "C207" everywhere |
+| ☰ More | Lists the commands below |
+| `/history` | Last 14 days: ✅ done (auto / manual) · ❌ not submitted · ⚪ not tracked (e-learning etc.) |
+| `/complete` · `/undo` | Pick an item from a short list |
+| `/rename` | Show "Database" instead of "C207" everywhere |
+| `/modules` | Switch modules on/off, or add one Lastcall missed |
 
 - Lists stay text-only; buttons appear only where you're choosing something
-- Each message is handled independently, so a slow Sync never freezes the bot; long
-  lists are split to fit Telegram's message limit
+- Each message is handled independently, so a slow Sync never freezes the bot
+- Always one message per reply: a list too long for Telegram's 4,096-character limit
+  shows whole items and ends with "…and N more"
 - One undeliverable alert never blocks the rest; network failures are retried later
 - Alerts (8 AM 3 days before / day before / on the day, plus new, moved and
-  ✅ submitted deadlines) carry a single 🔗 Open-in-POLITEMall button
+  ✅ submitted deadlines): whatever comes up at once arrives as one message grouped by
+  type, with 🔗 Open-in-POLITEMall buttons only for work that's still to do
 - **Private:** the first chat to send `/start` becomes the owner; everyone else is
   refused. New owners are offered module renaming as part of onboarding
 
@@ -141,7 +169,7 @@ Create a bot with [@BotFather](https://t.me/BotFather) and put its token in `con
 ## Project layout
 
 ```
-setup.bat  login.bat  due.bat  serve.bat  autosync.bat   double-click commands (Windows)
+setup.bat  login.bat  due.bat  serve.bat  autosync.bat  audit.bat   double-click commands (Windows)
 app/       duetracker/ (code) · tests/ · requirements*.txt · tools/ · .venv/
 config/    .env (your settings, git-ignored) · .env.example
 data/      database, saved POLITEMall login, logs (git-ignored)
@@ -179,6 +207,7 @@ python -m duetracker due --all
 python -m duetracker done 114          # mark as submitted
 python -m duetracker undo 114
 python -m duetracker serve             # REST API + scheduler
+python -m duetracker audit             # read-only: what POLITEMall has that Lastcall doesn't track
 ```
 
 ## Tests
@@ -197,11 +226,11 @@ above. No real student data is committed.
 - [x] SQLite storage with change detection
 - [x] CLI
 - [x] Automatic "done" detection for assignments
-- [ ] Same for quizzes and e-learning
+- [x] Quizzes: detected and auto-ticked
+- [x] Items outside the calendar: open-until dates, 📌 no-deadline items, ⚠️ announcement alerts
 - [x] REST API (FastAPI) with API-key auth
 - [x] Scheduled sync + reminder planning (3 days, 1 day, morning of)
 - [x] Telegram bot: menu, clean lists, history, pickers, module renaming, alerts
 - [x] Deployment: Docker + Caddy (auto HTTPS) on a Linux server; the laptop pushes
       submission checks every 2 hours via a background task
 - [ ] Multi-user onboarding (paste your own feed link)
-- [ ] POLITEMall news add-on

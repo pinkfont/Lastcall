@@ -12,8 +12,8 @@ import pytest
 from duetracker.db import Store
 from duetracker.parser import Deliverable, _split_module
 from duetracker.service import check_submissions
-from duetracker.telegram_bot import (MAX_MESSAGE, Bot, TelegramRejected, fmt_when, history_list,
-                                     split_message)
+from duetracker.telegram_bot import (MAX_MESSAGE, Bot, TelegramRejected, alerts_message, fit_message,
+                                     fmt_when, history_list)
 from tests.test_auto_done import FakePolitemall
 
 SGT = ZoneInfo("Asia/Singapore")
@@ -33,10 +33,10 @@ def store(tmp_path):
     s.close()
 
 
-# 1. Submissions are checked for the full 30 days History shows
+# 1. Submissions are checked for the full 14 days History shows
 def test_old_submitted_work_is_ticked_off(store):
     uid = store.ensure_user("me", "x")
-    store.sync(uid, [item("old", "Week 2", -25, db=20)], NOW - timedelta(days=30))
+    store.sync(uid, [item("old", "Week 2", -10, db=20)], NOW - timedelta(days=30))
     result = check_submissions(store, uid, FakePolitemall({(1, 20): True}), NOW)
     assert result.marked == ["C999 Week 2"]
 
@@ -46,10 +46,13 @@ def test_history_labels():
     rows = [{"module": "C1", "title": "A", "kind": "assignment", "done": False,
              "due_at": "2026-11-20T23:59:59+08:00"},
             {"module": "C1", "title": "Q", "kind": "quiz", "done": False,
+             "due_at": "2026-11-20T23:59:59+08:00"},
+            {"module": "C1", "title": "E", "kind": "elearning", "done": False,
              "due_at": "2026-11-20T23:59:59+08:00"}]
     text = history_list(rows, SGT)
     assert "❌ <b>C1</b> · A (incomplete)" in text
-    assert "⚪ <b>C1</b> · Q (not tracked)" in text
+    assert "❌ <b>C1</b> · Q (incomplete)" in text          # quizzes are tracked now
+    assert "⚪ <b>C1</b> · E (not tracked)" in text
 
 
 # 3. A slow command doesn't block the next one
@@ -113,18 +116,26 @@ class FakeApi:
     async def ack(self, i):
         self.acked.append(i)
 
+    async def announcements(self):
+        return []
 
-@pytest.mark.parametrize("mode,sent_titles,acked", [
-    ("reject_button", ["First", "Second"], [1, 2]),   # resent without the button
-    ("reject_all", ["Second"], [1, 2]),                # first skipped, second still sent
-])
-def test_bad_alert_does_not_block_queue(mode, sent_titles, acked):
-    tg, api = FlakyTelegram(mode), FakeApi()
+
+def test_rejected_buttons_are_dropped_and_alert_still_sent():
+    tg, api = FlakyTelegram("reject_button"), FakeApi()
     bot = Bot(tg, api)
     bot.owner = 1
     asyncio.run(bot.deliver_notifications())
-    assert [t for t, _ in tg.sent if any(s in t for s in sent_titles)] and api.acked == acked
-    assert all(any(s in t for s in sent_titles) for t, _ in tg.sent)
+    assert len(tg.sent) == 1 and tg.sent[0][1] is None        # one message, no buttons
+    assert "First" in tg.sent[0][0] and "Second" in tg.sent[0][0]
+    assert api.acked == [1, 2]
+
+
+def test_undeliverable_batch_is_dropped_so_later_alerts_get_through():
+    tg, api = FlakyTelegram("reject_all"), FakeApi()
+    bot = Bot(tg, api)
+    bot.owner = 1
+    asyncio.run(bot.deliver_notifications())
+    assert tg.sent == [] and api.acked == [1, 2]
 
 
 def test_network_error_keeps_alerts_for_later():
@@ -180,13 +191,70 @@ def test_overlapping_syncs_run_once(tmp_path, monkeypatch):
     assert len(calls) == 1 and len(results) == 2 and results[0] == results[1]
 
 
-# 7. Long lists are split without breaking items
-def test_split_message_keeps_items_whole():
-    blocks = [f"<b>C{i}</b> · Item {i}\nSun 29 Nov, 11:59 PM · in 3d" for i in range(200)]
-    chunks = split_message("\n\n".join(blocks))
-    assert len(chunks) > 1 and all(len(c) <= MAX_MESSAGE for c in chunks)
-    assert sum(c.count("<b>") for c in chunks) == 200
-    assert all(c.count("<b>") == c.count("</b>") for c in chunks)
+# 7. Long lists stay ONE message: whole items, then "…and N more"
+def test_long_list_fits_one_message():
+    blocks = ["📋 <b>Due in the next 30 days (200)</b>"] + [
+        f"<b>C{i}</b> · Item {i}\nSun 29 Nov, 11:59 PM · in 3d" for i in range(200)]
+    text = fit_message("\n\n".join(blocks))
+    assert len(text) <= MAX_MESSAGE
+    assert text.startswith("📋 <b>Due in the next 30 days (200)</b>")
+    shown = text.count("· Item ")
+    assert text.endswith(f"…and {200 - shown} more") and 0 < shown < 200
+    assert text.count("<b>") == text.count("</b>")             # no tag cut in half
+
+
+def test_short_list_is_unchanged():
+    assert fit_message("a\n\nb") == "a\n\nb"
+
+
+# Several alerts at once become ONE grouped message
+def _note(i, kind, title, link="https://x/item", due="2026-11-01T23:59:59+08:00"):
+    return {"id": i, "kind": kind, "deliverable": {
+        "module": "Database", "title": title, "due_at": due, "link": link}}
+
+
+def test_alerts_are_grouped_into_one_message():
+    notes = [_note(1, "submitted", "Week 1"), _note(2, "submitted", "Week 2"),
+             _note(3, "remind_1d", "Week 6", due="2026-11-27T23:59:59+08:00"),
+             _note(4, "submitted", "Week 3")]
+    text, markup = alerts_message(notes, SGT, NOW)
+    assert text.startswith("<b>✅ Submitted on POLITEMall (3)</b>")
+    assert "<b>⏰ Due tomorrow (1)</b>" in text
+    assert text.count("was due") == 3 and "overdue" not in text
+    assert [row[0]["text"] for row in markup["inline_keyboard"]] == ["🔗 Database · Week 6"]
+
+
+def test_single_submitted_alert_has_no_button():
+    text, markup = alerts_message([_note(1, "submitted", "Week 1")], SGT, NOW)
+    assert text == "<b>✅ Submitted on POLITEMall</b>\n<b>Database</b> · Week 1\nwas due Sun 01 Nov, 11:59 PM"
+    assert markup is None
+
+
+def test_burst_of_alerts_is_one_telegram_message():
+    sent = []
+
+    class Tg:
+        async def send(self, chat_id, text, markup=None):
+            sent.append(text)
+
+    class Api:
+        def __init__(self):
+            self.acked = []
+
+        async def notifications(self):
+            return [_note(i, "submitted", f"Week {i}") for i in range(1, 9)]
+
+        async def ack(self, i):
+            self.acked.append(i)
+
+        async def announcements(self):
+            return []
+
+    api = Api()
+    bot = Bot(Tg(), api)
+    bot.owner = 1
+    assert asyncio.run(bot.deliver_notifications()) == 8
+    assert len(sent) == 1 and "(8)" in sent[0] and api.acked == list(range(1, 9))
 
 
 # 8. Times read naturally

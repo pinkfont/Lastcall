@@ -37,6 +37,10 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("login", help="sign in to POLITEMall so submissions can be detected")
     sub.add_parser("serve", help="run the REST API and scheduler")
+    sub.add_parser("audit", help="list POLITEMall items Lastcall doesn't track yet (read-only)")
+    probe = sub.add_parser("probe", help="diagnostics: what POLITEMall shows about courses and quiz pages")
+    probe.add_argument("--course", default="C206")
+    probe.add_argument("--quiz", default="DevOps Essentials")
     sync = sub.add_parser("sync", help="fetch the feed and update the database")
     sync.add_argument("--no-submissions", action="store_true", help="skip the auto-done check")
     sync.add_argument("--log", action="store_true",
@@ -69,6 +73,20 @@ def main(argv: list[str] | None = None) -> int:
             uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_level="info")
             return 0
 
+        if args.command == "audit":
+            return _audit(store, user_id, settings)
+
+        if args.command == "probe":
+            from .paths import DATA_DIR
+            from .politemall_api import SubmissionClient
+            from .probe import run_probe
+            with SubmissionClient(settings.politemall_url, settings.session_dir) as client:
+                text = run_probe(client, args.course, args.quiz)
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            (DATA_DIR / "audit_probe.txt").write_text(text, encoding="utf-8")
+            print("Saved to data\\audit_probe.txt")
+            return 0
+
         if args.command == "login":
             try:
                 login(settings.politemall_url, settings.session_dir)
@@ -94,8 +112,9 @@ def main(argv: list[str] | None = None) -> int:
             if not (result.new or result.rescheduled or result.removed):
                 print("  No changes.")
             if not args.no_submissions:
+                _pull_module_prefs(store, user_id, settings)
                 result = _auto_done(store, user_id, settings, now)
-                _push_auto_done(store, user_id, settings, result.status)
+                _push_auto_done(store, user_id, settings, result.status, result)
 
         elif args.command == "due":
             until = None if args.all else now + timedelta(days=args.days)
@@ -108,8 +127,14 @@ def main(argv: list[str] | None = None) -> int:
             for r in rows:
                 due_at = datetime.fromisoformat(r["due_at"])
                 tick = ("[a]" if r["done_source"] == "auto" else "[x]") if r["done"] else "[ ]"
+                prefix = "open until " if r["date_kind"] == "open_until" else ""
                 print(f"{tick} #{r['id']:<4} {r['module_code']:<7} {r['title']}")
-                print(f"           {KIND_LABEL.get(r['kind'], r['kind'])} · {_fmt(due_at, now)}")
+                print(f"           {KIND_LABEL.get(r['kind'], r['kind'])} · {prefix}{_fmt(due_at, now)}")
+            undated = store.undated(user_id)
+            if undated:
+                print(f"\n📌 No deadline set ({len(undated)}):")
+                for r in undated:
+                    print(f"[ ] #{r['id']:<4} {r['module_code']:<7} {r['title']}")
 
         elif args.command in ("done", "undo"):
             row = store.set_done(user_id, args.id, done=(args.command == "done"))
@@ -123,6 +148,30 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         store.close()
+
+
+def _audit(store, user_id, settings) -> int:
+    from .audit import render, run_audit, to_json
+    from .paths import DATA_DIR
+    from .politemall_api import NotLoggedIn, SessionExpired, SubmissionClient
+
+    rows = store.conn.execute(
+        "SELECT uid, title, link, module_code, due_at FROM deliverables WHERE user_id = ? AND source = 'feed'",
+        (user_id,)).fetchall()
+    print("Checking your POLITEMall courses (read-only)... this takes about a minute.\n")
+    try:
+        with SubmissionClient(settings.politemall_url, settings.session_dir) as client:
+            report = run_audit(client, rows)
+    except (NotLoggedIn, SessionExpired) as exc:
+        print(f"{exc}\nDouble-click login, sign in, then run audit again.")
+        return 1
+    text = render(report)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    (DATA_DIR / "audit_report.txt").write_text(text, encoding="utf-8")
+    (DATA_DIR / "audit.json").write_text(to_json(report), encoding="utf-8")
+    print(text)
+    print("Saved to data\\audit_report.txt")
+    return 0
 
 
 def _run_logged(args, argv) -> int:
@@ -156,17 +205,40 @@ def _auto_done(store, user_id, settings, now):
         print(f"\nChecked {result.checked} assignment(s) on POLITEMall.")
         for title in result.marked:
             print(f"  SUBMITTED  {title}  (ticked off automatically)")
+        for title in result.new_items:
+            print(f"  NEW        {title}  (found in POLITEMall, not in your calendar)")
     return result
 
 
-def _push_auto_done(store, user_id, settings, check_status: str = "ok") -> None:
+def _pull_module_prefs(store, user_id, settings) -> None:
+    """Server mode: use the module choices made in Telegram (/modules) when reading courses."""
+    if not (settings.api_url and settings.api_key):
+        return
+    import requests
+    try:
+        resp = requests.get(f"{settings.api_url}/modules/prefs", headers={"X-API-Key": settings.api_key},
+                            timeout=30)
+        resp.raise_for_status()
+        server = resp.json()
+    except Exception:
+        return  # keep the last known choices
+    for code in store.module_prefs(user_id).keys() - server.keys():
+        store.set_module_pref(user_id, code, None)
+    for code, include in server.items():
+        store.set_module_pref(user_id, code, bool(include))
+
+
+def _push_auto_done(store, user_id, settings, check_status: str = "ok", result=None) -> None:
     """Hybrid mode: send auto-done results from this laptop to the deployed API."""
     if not (settings.api_url and settings.api_key):
         return
     import requests
     uids = store.auto_done_uids(user_id)
     try:
-        resp = requests.post(f"{settings.api_url}/submissions", json={"uids": uids, "status": check_status},
+        payload = {"uids": uids, "status": check_status,
+                   "items": [i.to_dict() for i in getattr(result, "items", [])],
+                   "announcements": getattr(result, "announcements", [])}
+        resp = requests.post(f"{settings.api_url}/submissions", json=payload,
                              headers={"X-API-Key": settings.api_key}, timeout=30)
         resp.raise_for_status()
         marked = resp.json()["marked_done"]

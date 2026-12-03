@@ -3,8 +3,9 @@
 It talks to Telegram's Bot API directly (long polling) and to the Lastcall API
 over HTTP, exactly like any other client would, so it can later run on its own.
 
-Menu (buttons pinned under the chat, also in the "/" menu):
-    📋 Due · 📅 Due 30 · 🔄 Sync · 🕘 History · ✅ Mark complete · ↩️ Undo mark · ✏️ Rename module
+Menu (buttons pinned under the chat):   📋 Due · 📅 Due 30 · 🔄 Sync · ☰ More
+Less-used actions are / commands (listed by ☰ More and in Telegram's "/" menu):
+    /history · /complete · /undo · /rename · /modules · /help
 
 Lists are plain text. Buttons only appear where you're choosing something
 (the Mark complete / Undo mark / Rename pickers) and as 🔗 Open on reminders.
@@ -25,31 +26,32 @@ import httpx
 log = logging.getLogger("duetracker.bot")
 
 PICKER_LIMIT = 20
+ALERT_BUTTONS = 8
 MAX_MESSAGE = 3900  # Telegram's limit is 4096 characters; leave headroom
 
 
-def split_message(text: str, limit: int = MAX_MESSAGE) -> list[str]:
-    """Split on blank lines (between list items) so no HTML tag is cut in half."""
-    chunks, current = [], ""
-    for block in text.split("\n\n"):
-        candidate = f"{current}\n\n{block}" if current else block
-        if len(candidate) <= limit:
-            current = candidate
-        else:
-            if current:
-                chunks.append(current)
-            current = block[:limit]
-    if current:
-        chunks.append(current)
-    return chunks or [""]
+def fit_message(text: str, limit: int = MAX_MESSAGE) -> str:
+    """Keep a list to ONE Telegram message: whole items only, then "…and N more".
+
+    Items are separated by blank lines, so no item (or HTML tag) is ever cut in half."""
+    if len(text) <= limit:
+        return text
+    blocks = text.split("\n\n")
+    kept = [blocks[0]]  # the heading
+    for i, block in enumerate(blocks[1:], start=1):
+        more = f"\n\n…and {len(blocks) - i} more"
+        if len("\n\n".join(kept + [block])) + len(more) > limit:
+            return "\n\n".join(kept) + more
+        kept.append(block)
+    return "\n\n".join(kept)
 
 # Menu button text -> action. Slash commands map to the same actions.
 BTN_DUE, BTN_DUE30, BTN_SYNC = "📋 Due", "📅 Due 30", "🔄 Sync"
+BTN_MORE = "☰ More"
+# Former buttons, still understood if someone taps an old keyboard:
 BTN_HISTORY, BTN_COMPLETE, BTN_UNDO, BTN_RENAME = "🕘 History", "✅ Mark complete", "↩️ Undo mark", "✏️ Rename module"
 MENU = {"keyboard": [[{"text": BTN_DUE}, {"text": BTN_DUE30}],
-                     [{"text": BTN_SYNC}, {"text": BTN_HISTORY}],
-                     [{"text": BTN_COMPLETE}, {"text": BTN_UNDO}],
-                     [{"text": BTN_RENAME}]],
+                     [{"text": BTN_SYNC}, {"text": BTN_MORE}]],
         "resize_keyboard": True, "is_persistent": True}
 ACTIONS = {
     BTN_DUE: "due", "/due": "due",
@@ -59,17 +61,31 @@ ACTIONS = {
     BTN_COMPLETE: "complete", "/complete": "complete",
     BTN_UNDO: "undo", "/undo": "undo",
     BTN_RENAME: "rename", "/rename": "rename",
+    BTN_MORE: "more", "/more": "more",
+    "/modules": "modules",
     "/help": "help", "/menu": "help",
 }
 COMMANDS = [  # shown in Telegram's "/" menu
     {"command": "due", "description": "What's due in the next 7 days"},
     {"command": "due30", "description": "What's due in the next 30 days"},
     {"command": "sync", "description": "Fetch the latest from POLITEMall"},
-    {"command": "history", "description": "Completed and missed, last 30 days"},
+    {"command": "history", "description": "Completed and missed, last 14 days"},
     {"command": "complete", "description": "Mark something as complete"},
     {"command": "undo", "description": "Undo a completed mark"},
     {"command": "rename", "description": "Give a module a friendlier name"},
+    {"command": "modules", "description": "Choose which modules Lastcall follows"},
+    {"command": "help", "description": "What Lastcall does"},
 ]
+
+MORE = (
+    "<b>More</b>: tap a command\n\n"
+    "/history: completed and missed, last 14 days\n"
+    "/complete: mark something as complete\n"
+    "/undo: undo a completed mark\n"
+    "/rename: give a module a friendlier name\n"
+    "/modules: choose which modules Lastcall follows\n"
+    "/help: what Lastcall does"
+)
 
 HEADINGS = {
     "remind_3d": "⏰ Due in 3 days",
@@ -82,9 +98,8 @@ HELP = (
     "<b>Lastcall</b>: your POLITEMall deadlines\n\n"
     "📋 <b>Due</b>: next 7 days  ·  📅 <b>Due 30</b>: next 30 days\n"
     "🔄 <b>Sync</b>: fetch from POLITEMall now, then show what's due\n"
-    "🕘 <b>History</b>: completed and missed in the last 30 days\n"
-    "✅ <b>Mark complete</b> / ↩️ <b>Undo mark</b>: pick an item\n"
-    "✏️ <b>Rename module</b>: e.g. C207 → Database\n\n"
+    "☰ <b>More</b>: history, marking things complete, module names and choices\n\n"
+    "Submitted assignments and completed quizzes are ticked off automatically.\n"
     "I'll also message you at 8 AM 3 days before, the day before and on the day "
     "something is due, and when a deadline is added, moved or submitted."
 )
@@ -153,7 +168,7 @@ class DuetrackerAPI:
     async def deliverables(self, days: int = 7):
         return await self._req("GET", "/deliverables", params={"days": days})
 
-    async def history(self, days: int = 30):
+    async def history(self, days: int = 14):
         return await self._req("GET", "/history", params={"days": days})
 
     async def complete_choices(self):
@@ -183,8 +198,20 @@ class DuetrackerAPI:
     async def reset_name(self, code: str):
         return await self._req("DELETE", f"/modules/{code}/alias")
 
+    async def follow(self, code: str, follow: bool | None):
+        return await self._req("PUT", f"/modules/{code}/follow", json={"follow": follow})
+
     async def notifications(self):
         return await self._req("GET", "/notifications")
+
+    async def undated(self):
+        return await self._req("GET", "/undated")
+
+    async def announcements(self):
+        return await self._req("GET", "/announcements")
+
+    async def ack_announcement(self, ann_id: int):
+        return await self._req("POST", f"/announcements/{ann_id}/ack")
 
     async def ack(self, notification_id: int):
         return await self._req("POST", f"/notifications/{notification_id}/ack")
@@ -228,36 +255,106 @@ def _name(item: dict) -> str:
     return f"<b>{html.escape(item['module'])}</b> · {html.escape(item['title'])}"
 
 
-def due_list(items: list[dict], days: int, tz: ZoneInfo, now: datetime) -> str:
-    if not items:
-        return f"📋 Nothing due in the next {days} days 🎉"
-    blocks = [f"📋 <b>Due in the next {days} days ({len(items)})</b>"]
-    for item in items:
-        due = _due(item, tz)
-        blocks.append(f"{_name(item)}\n{fmt_when(due)} · {time_left(due, now)}")
+def when_text(item: dict, tz: ZoneInfo, now: datetime) -> str:
+    """'Sun 29 Nov, 11:59 PM · in 3d 5h' / 'open until Sat 31 Jan, …' / 'no deadline set'."""
+    kind = item.get("date_kind", "due")
+    if kind == "none":
+        return "no deadline set"
+    due = _due(item, tz)
+    prefix = "open until " if kind == "open_until" else ""
+    return f"{prefix}{fmt_when(due)} · {time_left(due, now)}"
+
+
+def due_list(items: list[dict], days: int, tz: ZoneInfo, now: datetime,
+             undated: list[dict] | None = None, show_undated: bool = False) -> str:
+    """The Due list. Items with no dates are listed in full (Due 30) or just counted (Due)."""
+    undated = undated or []
+    if items:
+        blocks = [f"📋 <b>Due in the next {days} days ({len(items)})</b>"]
+        blocks += [f"{_name(item)}\n{when_text(item, tz, now)}" for item in items]
+    else:
+        blocks = [f"📋 Nothing due in the next {days} days 🎉"]
+    if undated and show_undated:
+        blocks.append(f"📌 <b>No deadline set ({len(undated)})</b>")
+        blocks += [_name(item) for item in undated]
+    elif undated:
+        blocks.append(f"📌 {len(undated)} more with no deadline set (see 📅 Due 30)")
     return "\n\n".join(blocks)
 
 
 def history_list(items: list[dict], tz: ZoneInfo) -> str:
     if not items:
-        return "🕘 Nothing completed or missed in the last 30 days."
-    lines = ["🕘 <b>Last 30 days</b>\n✅ done · ❌ not submitted · ⚪ not tracked (mark it yourself)"]
+        return "🕘 Nothing completed or missed in the last 14 days."
+    lines = ["🕘 <b>Last 14 days</b>\n✅ done · ❌ not submitted · ⚪ not tracked (e-learning etc.: mark it yourself)"]
     for item in items:
         due = _due(item, tz)
         if item["done"]:
             how = "auto" if item.get("done_source") == "auto" else "manual"
-            lines.append(f"✅ {_name(item)} ({how})\n      due {due:%a %d %b}")
-        elif item.get("kind") == "assignment":
+            when = "no deadline set" if item.get("date_kind") == "none" else f"due {due:%a %d %b}"
+            lines.append(f"✅ {_name(item)} ({how})\n      {when}")
+        elif item.get("kind") in ("assignment", "quiz"):
             lines.append(f"❌ {_name(item)} (incomplete)\n      was due {due:%a %d %b}")
-        else:  # quizzes, e-learning, peer evaluations aren't auto-checked yet
+        else:  # e-learning and peer evaluations aren't auto-checked
             lines.append(f"⚪ {_name(item)} (not tracked)\n      was due {due:%a %d %b}")
     return "\n\n".join(lines)
 
 
-def reminder_text(heading: str, item: dict, tz: ZoneInfo, now: datetime) -> str:
-    due = _due(item, tz)
-    return (f"<b>{html.escape(heading)}</b>\n{_name(item)}\n"
-            f"{fmt_when(due)} · {time_left(due, now)}")
+def alert_line(kind: str, item: dict, tz: ZoneInfo, now: datetime) -> str:
+    if kind == "submitted":  # already handed in: the countdown doesn't matter
+        if item.get("date_kind") == "none":
+            return _name(item)
+        return f"{_name(item)}\nwas due {fmt_when(_due(item, tz))}"
+    return f"{_name(item)}\n{when_text(item, tz, now)}"
+
+
+def reminder_text(heading: str, item: dict, tz: ZoneInfo, now: datetime, kind: str = "") -> str:
+    return f"<b>{html.escape(heading)}</b>\n{alert_line(kind, item, tz, now)}"
+
+
+def announcement_lines(anns: list[dict], tz: ZoneInfo) -> list[str]:
+    lines = []
+    for a in anns:
+        posted = datetime.fromisoformat(a["posted_at"]).astimezone(tz) if a.get("posted_at") else None
+        when = f"posted {posted:%a %d %b}" if posted else "new announcement"
+        lines.append(f"<b>{html.escape(a['module'])}</b> · {html.escape(a['title'])}\n{when} · check it for a deadline")
+    return lines
+
+
+def alerts_message(notes: list[dict], tz: ZoneInfo, now: datetime, anns: list[dict] | None = None):
+    """Everything that came up at once, as ONE message grouped by type.
+
+    A single alert keeps its simple layout with one 🔗 Open button. Several alerts become
+    sections like "✅ Submitted on POLITEMall (6)", with 🔗 buttons only for items that
+    still need doing (not for ones already submitted)."""
+    anns = anns or []
+    if len(notes) == 1 and not anns:
+        note = notes[0]
+        heading = notification_heading(note["kind"])
+        markup = None if note["kind"] == "submitted" else link_button(note["deliverable"])
+        return reminder_text(heading, note["deliverable"], tz, now, note["kind"]), markup
+
+    groups: dict[str, list[dict]] = {}
+    for note in notes:
+        groups.setdefault(notification_heading(note["kind"]), []).append(note)
+    sections = []
+    for heading, group in groups.items():
+        lines = [f"<b>{html.escape(heading)} ({len(group)})</b>"]
+        lines += [alert_line(n["kind"], n["deliverable"], tz, now) for n in group]
+        sections.append("\n\n".join(lines))
+    if anns:
+        sections.append("\n\n".join([f"<b>⚠️ Possible deadline ({len(anns)})</b>"] + announcement_lines(anns, tz)))
+
+    rows = []
+    for note in notes:
+        item = note["deliverable"]
+        if note["kind"] != "submitted" and item.get("link") and len(rows) < ALERT_BUTTONS:
+            label = f"🔗 {item['module']} · {item['title']}"
+            rows.append([{"text": label if len(label) <= 40 else label[:39] + "…", "url": item["link"]}])
+    for a in anns:
+        if a.get("link") and len(rows) < ALERT_BUTTONS:
+            label = f"🔗 {a['module']} announcement"
+            rows.append([{"text": label[:40], "url": a["link"]}])
+    return fit_message("\n\n".join(sections)), ({"inline_keyboard": rows} if rows else None)
 
 
 def link_button(item: dict):
@@ -272,7 +369,8 @@ def picker(items: list[dict], action: str, tz: ZoneInfo):
     for item in items[:PICKER_LIMIT]:
         label = f"{item['module']} · {item['title']}"
         label = label if len(label) <= 48 else label[:47] + "…"
-        rows.append([{"text": f"{label} · {_due(item, tz):%d %b}",
+        when = "no deadline" if item.get("date_kind") == "none" else f"{_due(item, tz):%d %b}"
+        rows.append([{"text": f"{label} · {when}",
                       "callback_data": f"{action}:{item['id']}"}])
     rows.append([{"text": "✖️ Cancel", "callback_data": "cancel"}])
     return {"inline_keyboard": rows}
@@ -293,15 +391,14 @@ class Bot:
         self.warned_expired = False
         self.warned_quiet = False
         self.renaming: str | None = None  # module code waiting for a new name
+        self.adding_module = False        # waiting for a module code to follow
 
     def now(self) -> datetime:
         return datetime.now(self.tz)
 
-    async def send_long(self, chat_id: int, text: str, markup=None) -> None:
-        """Send a list that may be longer than one Telegram message."""
-        chunks = split_message(text)
-        for i, chunk in enumerate(chunks):
-            await self.tg.send(chat_id, chunk, markup if i == len(chunks) - 1 else None)
+    async def send_list(self, chat_id: int, text: str, markup=None) -> None:
+        """Always exactly one message, however long the list."""
+        await self.tg.send(chat_id, fit_message(text), markup)
 
     async def load_owner(self) -> None:
         self.owner = await self.api.owner()
@@ -322,7 +419,9 @@ class Bot:
         if first == "/start":
             if self.owner is None and await self.api.claim(chat_id):
                 self.owner = chat_id
-                await self.tg.send(chat_id, "👋 You're now the owner of this bot.\n\n" + HELP, MENU)
+                await self.tg.send(chat_id, "👋 You're now the owner of this bot.\n\n" + HELP
+                                   + "\n\n📚 Tip: after your first 🔄 Sync, check /modules to make sure "
+                                     "Lastcall follows the right modules.", MENU)
                 await self.tg.send(
                     chat_id, "Want friendlier module names, like <b>Database</b> instead of <b>C207</b>?",
                     {"inline_keyboard": [[{"text": "✏️ Rename modules", "callback_data": "rename"},
@@ -342,22 +441,31 @@ class Bot:
         if action is None and self.renaming:
             await self._finish_rename(chat_id, text)
             return
-        self.renaming = None  # any menu action cancels a pending rename
+        if action is None and self.adding_module:
+            await self._finish_add_module(chat_id, text)
+            return
+        self.renaming, self.adding_module = None, False  # any menu action cancels pending input
 
         if action == "due":
-            await self.send_long(chat_id, due_list(await self.api.deliverables(7), 7, self.tz, self.now()), MENU)
+            await self.send_list(chat_id, due_list(await self.api.deliverables(7), 7, self.tz, self.now(),
+                                                   await self.api.undated()), MENU)
         elif action == "due30":
-            await self.send_long(chat_id, due_list(await self.api.deliverables(30), 30, self.tz, self.now()), MENU)
+            await self.send_list(chat_id, due_list(await self.api.deliverables(30), 30, self.tz, self.now(),
+                                                   await self.api.undated(), show_undated=True), MENU)
         elif action == "sync":
             await self._sync(chat_id)
         elif action == "history":
-            await self.send_long(chat_id, history_list(await self.api.history(30), self.tz), MENU)
+            await self.send_list(chat_id, history_list(await self.api.history(14), self.tz), MENU)
         elif action == "complete":
             await self._show_picker(chat_id, "complete")
         elif action == "undo":
             await self._show_picker(chat_id, "undo")
         elif action == "rename":
             await self._show_modules(chat_id)
+        elif action == "modules":
+            await self.tg.send(chat_id, *await self._modules_screen())
+        elif action == "more":
+            await self.tg.send(chat_id, MORE, MENU)
         elif action == "help":
             await self.tg.send(chat_id, HELP, MENU)
         else:
@@ -375,7 +483,7 @@ class Bot:
         if r.get("submitted"):
             notes.append(f"✅ {r['submitted']} submission(s) detected on POLITEMall.")
         if r.get("new"):
-            notes.append(f"🆕 {r['new']} new deliverable(s).")
+            notes.append(f"🆕 {r['new']} new deliverable(s) (sent as a separate alert).")
         if r.get("submission_check") == "expired":
             notes.append(EXPIRED_WARNING)
         elif r.get("submission_check") == "not_logged_in":
@@ -384,7 +492,8 @@ class Bot:
             notes.append("Submissions are checked from your laptop, which hasn't reported in yet.")
         header = "✔️ Synced." + ("\n" + "\n".join(notes) if notes else "")
         await self.tg.edit(chat_id, status_msg["message_id"], header)
-        await self.send_long(chat_id, due_list(await self.api.deliverables(7), 7, self.tz, self.now()), MENU)
+        await self.send_list(chat_id, due_list(await self.api.deliverables(7), 7, self.tz, self.now(),
+                                               await self.api.undated()), MENU)
 
     async def _show_picker(self, chat_id: int, kind: str) -> None:
         if kind == "complete":
@@ -393,7 +502,7 @@ class Bot:
                                      "✅ <b>Which one did you complete?</b>", "done")
         else:
             items = await self.api.undo_choices()
-            empty, prompt, action = ("Nothing completed in the last 30 days.",
+            empty, prompt, action = ("Nothing completed in the last 14 days.",
                                      "↩️ <b>Which one should be unmarked?</b>", "undo")
         if not items:
             await self.tg.send(chat_id, empty, MENU)
@@ -401,7 +510,7 @@ class Bot:
         await self.tg.send(chat_id, prompt, picker(items, action, self.tz))
 
     async def _show_modules(self, chat_id: int) -> None:
-        mods = await self.api.modules()
+        mods = [m for m in await self.api.modules() if m.get("following", True)]
         if not mods:
             await self.tg.send(chat_id, "No modules found yet. Try 🔄 Sync first.", MENU)
             return
@@ -411,6 +520,30 @@ class Bot:
             rows.append([{"text": label[:60], "callback_data": f"rename:{m['code']}"}])
         rows.append([{"text": "✖️ Cancel", "callback_data": "cancel"}])
         await self.tg.send(chat_id, "✏️ <b>Which module do you want to rename?</b>", {"inline_keyboard": rows})
+
+    async def _modules_screen(self):
+        mods = await self.api.modules()
+        lines = ["📚 <b>Your modules</b>",
+                 "Lastcall picks this semester's modules automatically. Tap one to switch it off or on."]
+        rows = []
+        for m in mods:
+            mark = "✅" if m["following"] else "❌"
+            label = f"{mark} {m['alias'] or m['code']}" + (f" · {m['name']}" if m["name"] else "")
+            rows.append([{"text": label[:60], "callback_data": f"follow:{m['code']}"}])
+        rows.append([{"text": "➕ Add a module", "callback_data": "addmod"}])
+        if not mods:
+            lines.append("\nNo modules found yet. Try 🔄 Sync first.")
+        return "\n".join(lines), {"inline_keyboard": rows}
+
+    async def _finish_add_module(self, chat_id: int, text: str) -> None:
+        self.adding_module = False
+        code = text.strip().split()[0].upper()[:20] if text.strip() else ""
+        if not code:
+            await self.tg.send(chat_id, "Okay, cancelled.", MENU)
+            return
+        await self.api.follow(code, True)
+        await self.tg.send(chat_id, f"📚 Lastcall will follow <b>{html.escape(code)}</b> from the next 🔄 Sync "
+                                    "(if you're enrolled in it).", MENU)
 
     async def _finish_rename(self, chat_id: int, text: str) -> None:
         code, self.renaming = self.renaming, None
@@ -433,8 +566,22 @@ class Bot:
             return
         action, _, value = query.get("data", "").partition(":")
 
+        if action == "follow" and value:
+            mods = {m["code"]: m for m in await self.api.modules()}
+            now_following = not mods.get(value, {}).get("following", True)
+            await self.api.follow(value, now_following)
+            await self.tg.answer(query["id"], "Following ✅" if now_following else "Switched off ❌")
+            await self.tg.edit(chat_id, message_id, *await self._modules_screen())
+            return
+
+        if action == "addmod":
+            self.adding_module = True
+            await self.tg.answer(query["id"])
+            await self.tg.send(chat_id, "➕ Send the module code to follow, e.g. <b>C206</b>.")
+            return
+
         if action == "cancel":
-            self.renaming = None
+            self.renaming, self.adding_module = None, False
             await self.tg.answer(query["id"])
             await self.tg.edit(chat_id, message_id, "Okay, cancelled.")
             return
@@ -492,26 +639,28 @@ class Bot:
     async def deliver_notifications(self) -> int:
         if self.owner is None:
             return 0
-        sent = 0
-        for note in await self.api.notifications():
-            item = note["deliverable"]
-            text = reminder_text(notification_heading(note["kind"]), item, self.tz, self.now())
+        notes = await self.api.notifications()
+        anns = await self.api.announcements()
+        if not notes and not anns:
+            return 0
+        text, markup = alerts_message(notes, self.tz, self.now(), anns)
+        try:
+            await self.tg.send(self.owner, text, markup)
+        except TelegramRejected as exc:
+            # Telegram refused it (e.g. an odd link). Try once without buttons; if that
+            # fails too, drop this batch so later alerts still get through.
+            log.warning("alerts rejected (%s); retrying without buttons", exc)
             try:
-                await self.tg.send(self.owner, text, link_button(item))
-            except TelegramRejected as exc:
-                # Telegram refused this message (e.g. an odd link). Try once without
-                # the button; if that fails too, skip it so later alerts still arrive.
-                log.warning("alert %s rejected (%s); retrying without button", note["id"], exc)
-                try:
-                    await self.tg.send(self.owner, text)
-                except TelegramRejected as exc2:
-                    log.warning("alert %s skipped: %s", note["id"], exc2)
-                    await self.api.ack(note["id"])
-                    continue
-            # Network problems raise other errors: nothing is acked, so it's retried later.
+                await self.tg.send(self.owner, text)
+            except TelegramRejected as exc2:
+                log.warning("alerts skipped: %s", exc2)
+        # Network problems raise other errors before this point: nothing is acked,
+        # so the same alerts are retried on the next round.
+        for note in notes:
             await self.api.ack(note["id"])
-            sent += 1
-        return sent
+        for a in anns:
+            await self.api.ack_announcement(a["id"])
+        return len(notes) + len(anns)
 
     # -- loops --
 

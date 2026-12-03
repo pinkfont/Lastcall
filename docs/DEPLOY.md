@@ -81,7 +81,7 @@ Save with **Ctrl+O, Enter**, exit with **Ctrl+X**. **Don't run install.sh again 
 Open a **second** Command Prompt on your laptop:
 
 ```
-scp -i C:\Users\paper\.ssh\lastcall.key C:\Users\paper\duetracker\data\duetracker.db ubuntu@IP:~/
+scp -i C:\Users\paper\.ssh\lastcall.key C:\Users\paper\Lastcall\data\duetracker.db ubuntu@IP:~/
 ```
 
 Back on the server:

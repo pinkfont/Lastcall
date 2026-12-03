@@ -42,6 +42,7 @@ class DeliverableOut(BaseModel):
     link: str | None
     done: bool
     done_source: str | None
+    date_kind: str = "due"  # due | open_until (closes then, no due date) | none (no dates at all)
 
 
 class NotificationOut(BaseModel):
@@ -71,6 +72,12 @@ class ModuleOut(BaseModel):
     code: str
     name: str
     alias: str | None
+    following: bool = True       # shown in lists and alerts
+    choice: str = "auto"         # auto (detected) | on | off (set by the user in /modules)
+
+
+class FollowIn(BaseModel):
+    follow: bool | None          # True / False, or None to go back to automatic
 
 
 class AliasIn(BaseModel):
@@ -84,6 +91,16 @@ class OwnerIn(BaseModel):
 class SubmissionsIn(BaseModel):
     uids: list[str]  # feed UIDs that POLITEMall shows as submitted
     status: str = "ok"  # the laptop's check result: ok | expired | not_logged_in | error
+    items: list[dict] = []          # assignments/quizzes the laptop read straight from POLITEMall
+    announcements: list[dict] = []  # deadline-like announcements the laptop found
+
+
+class AnnouncementOut(BaseModel):
+    id: int
+    module: str
+    title: str
+    posted_at: datetime | None
+    link: str | None
 
 
 class SubmissionsOut(BaseModel):
@@ -96,6 +113,7 @@ def _deliverable(row, aliases: dict[str, str] | None = None) -> DeliverableOut:
         module=(aliases or {}).get(row["module_code"]) or row["module_code"],
         title=row["title"], kind=row["kind"], due_at=datetime.fromisoformat(row["due_at"]),
         link=row["link"], done=bool(row["done"]), done_source=row["done_source"],
+        date_kind=row["date_kind"] if "date_kind" in row.keys() else "due",
     )
 
 
@@ -157,6 +175,7 @@ def create_app(settings: Settings | None = None, run_scheduler: bool = True,
             else:
                 a = auto_done(store, user_id, settings.politemall_url, settings.session_dir, now)
                 out.submitted, out.submission_check = len(a.marked), a.status
+                out.new += len(a.new_items)
                 if a.status == "error":
                     log.warning("submission check failed: %s", a.error)
             status["last_sync"], status["submission_check"] = now, out.submission_check
@@ -232,6 +251,14 @@ def create_app(settings: Settings | None = None, run_scheduler: bool = True,
         """The laptop reports which assignments POLITEMall shows as submitted."""
         store.set_meta("laptop_status", body.status)
         store.set_meta("laptop_last_push", datetime.now(tz).isoformat())
+        if body.status == "ok" and (body.items or body.announcements):
+            from .courses import ApiItem
+            from .service import apply_course_data
+            try:
+                items = [ApiItem.from_dict(d) for d in body.items]
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(422, f"Bad item: {exc}")
+            apply_course_data(store, user_id, items, body.announcements, datetime.now(tz))
         rows = store.mark_done_by_uids(user_id, body.uids, source="auto")
         return SubmissionsOut(marked_done=[f"{r['module_code']} {r['title']}" for r in rows])
 
@@ -255,7 +282,7 @@ def create_app(settings: Settings | None = None, run_scheduler: bool = True,
         return {"acked": notification_id}
 
     @app.get("/history", response_model=list[DeliverableOut], dependencies=protected)
-    def history(days: int = Query(30, ge=1, le=365), store: Store = Depends(store_dep),
+    def history(days: int = Query(14, ge=1, le=365), store: Store = Depends(store_dep),
                 user_id: int = Depends(user_dep)):
         """Completed in the last `days` days, plus overdue items that were never done."""
         now = datetime.now(tz)
@@ -272,18 +299,43 @@ def create_app(settings: Settings | None = None, run_scheduler: bool = True,
 
     @app.get("/pickers/undo", response_model=list[DeliverableOut], dependencies=protected)
     def undo_choices(store: Store = Depends(store_dep), user_id: int = Depends(user_dep)):
-        """Recently completed items (last 30 days), newest first."""
+        """Recently completed items (last 14 days), newest first."""
         aliases = store.aliases(user_id)
-        rows = store.recently_done(user_id, datetime.now(tz) - timedelta(days=30))
+        rows = store.recently_done(user_id, datetime.now(tz) - timedelta(days=14))
         return [_deliverable(r, aliases) for r in rows]
 
     @app.get("/modules", response_model=list[ModuleOut], dependencies=protected)
     def modules(store: Store = Depends(store_dep), user_id: int = Depends(user_dep)):
-        """This semester's modules (anything due in the last 60 days or later)."""
-        aliases = store.aliases(user_id)
-        rows = store.modules(user_id, datetime.now(tz) - timedelta(days=60))
-        return [ModuleOut(code=r["module_code"], name=r["module_name"], alias=aliases.get(r["module_code"]))
-                for r in rows]
+        """This semester's modules, plus any the user switched on or off in /modules."""
+        aliases, prefs = store.aliases(user_id), store.module_prefs(user_id)
+        found = {r["module_code"]: r["module_name"]
+                 for r in store.modules(user_id, datetime.now(tz) - timedelta(days=60))}
+        for code in prefs:
+            found.setdefault(code, "")
+        out = []
+        for code, name in sorted(found.items()):
+            choice = prefs.get(code)
+            out.append(ModuleOut(code=code, name=name, alias=aliases.get(code),
+                                 following=choice is not False,
+                                 choice="auto" if choice is None else ("on" if choice else "off")))
+        return out
+
+    @app.put("/modules/{code}/follow", response_model=ModuleOut, dependencies=protected)
+    def follow_module(code: str, body: FollowIn, store: Store = Depends(store_dep),
+                      user_id: int = Depends(user_dep)):
+        """Switch a module on/off for this user (None = automatic again)."""
+        code = code.strip()
+        if not code or len(code) > 20:
+            raise HTTPException(422, "Module code must be 1-20 characters")
+        store.set_module_pref(user_id, code, body.follow)
+        choice = "auto" if body.follow is None else ("on" if body.follow else "off")
+        return ModuleOut(code=code, name="", alias=store.aliases(user_id).get(code),
+                         following=body.follow is not False, choice=choice)
+
+    @app.get("/modules/prefs", dependencies=protected)
+    def module_prefs(store: Store = Depends(store_dep), user_id: int = Depends(user_dep)):
+        """The user's on/off choices (the laptop fetches these before reading courses)."""
+        return store.module_prefs(user_id)
 
     @app.put("/modules/{code}/alias", response_model=ModuleOut, dependencies=protected)
     def rename_module(code: str, body: AliasIn, store: Store = Depends(store_dep),
@@ -298,6 +350,27 @@ def create_app(settings: Settings | None = None, run_scheduler: bool = True,
     def reset_module(code: str, store: Store = Depends(store_dep), user_id: int = Depends(user_dep)):
         store.set_alias(user_id, code, None)
         return {"code": code, "alias": None}
+
+    @app.get("/undated", response_model=list[DeliverableOut], dependencies=protected)
+    def undated(store: Store = Depends(store_dep), user_id: int = Depends(user_dep)):
+        """Assignments/quizzes with no dates at all ("📌 No deadline set"), not done."""
+        aliases = store.aliases(user_id)
+        return [_deliverable(r, aliases) for r in store.undated(user_id)]
+
+    @app.get("/announcements", response_model=list[AnnouncementOut], dependencies=protected)
+    def announcements(store: Store = Depends(store_dep), user_id: int = Depends(user_dep)):
+        """New announcements that mention deadlines, waiting to be sent."""
+        aliases = store.aliases(user_id)
+        return [AnnouncementOut(id=r["id"], module=aliases.get(r["module_code"]) or r["module_code"],
+                                title=r["title"],
+                                posted_at=datetime.fromisoformat(r["posted_at"]) if r["posted_at"] else None,
+                                link=r["link"]) for r in store.pending_announcements(user_id)]
+
+    @app.post("/announcements/{ann_id}/ack", dependencies=protected)
+    def ack_announcement(ann_id: int, store: Store = Depends(store_dep), user_id: int = Depends(user_dep)):
+        if not store.ack_announcement(user_id, ann_id):
+            raise HTTPException(404, "No such pending announcement")
+        return {"acked": ann_id}
 
     @app.get("/status", response_model=StatusOut, dependencies=protected)
     def get_status(store: Store = Depends(store_dep)):

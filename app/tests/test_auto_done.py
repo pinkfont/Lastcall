@@ -34,6 +34,13 @@ class FakePolitemall:
         self.calls.append((ou, db))
         return self.submitted.get((ou, db), False)
 
+    def find_quiz_id(self, ou, title):
+        return None
+
+    def has_completed_quiz(self, ou, quiz_id):
+        self.calls.append(("quiz", ou, quiz_id))
+        return self.submitted.get(("quiz", ou, quiz_id), False)
+
 
 @pytest.fixture
 def store(tmp_path):
@@ -70,7 +77,7 @@ def test_falls_back_to_matching_folder_by_name(store):
     assert result.marked == ["C999 Poster Submission"]
 
 
-def test_skips_quizzes_already_done_and_unknowns(store):
+def test_checks_quizzes_skips_done_and_unknowns(store):
     uid = store.ensure_user("me", "x")
     store.sync(uid, [
         item("q", "Quiz 1", f"{BASE}/lms/quizzing/quizzing.d2l?ou=1&qi=5", kind="quiz"),
@@ -80,11 +87,11 @@ def test_skips_quizzes_already_done_and_unknowns(store):
     ], NOW)
     manual = next(r for r in store.upcoming(uid, NOW) if r["title"] == "Manual one")
     store.set_done(uid, manual["id"])
-    fake = FakePolitemall({(1, 30): None})
+    fake = FakePolitemall({(1, 30): None, ("quiz", 1, 5): True})
     result = check_submissions(store, uid, fake, NOW)
-    assert fake.calls == [(1, 30)]          # quiz and already-done item not checked
+    assert sorted(map(str, fake.calls)) == sorted(map(str, [(1, 30), ("quiz", 1, 5)]))  # done item skipped
     assert result.unknown == 2               # "No access" + "No ids"
-    assert result.marked == []
+    assert result.marked == ["C999 Quiz 1"]  # quiz auto-ticked
 
 
 def test_old_database_is_upgraded(tmp_path):

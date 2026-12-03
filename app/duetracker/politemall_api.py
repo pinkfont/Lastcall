@@ -46,6 +46,47 @@ def ids_from_link(link: str | None) -> tuple[int | None, int | None]:
     return (int(ou.group(1)) if ou else None, int(db.group(1)) if db else None)
 
 
+def quiz_id_from_link(link: str | None) -> int | None:
+    match = re.search(r"[?&]qi=(\d+)", link or "")
+    return int(match.group(1)) if match else None
+
+
+def html_to_text(page: str) -> str:
+    """Visible text of an HTML page: drop scripts/styles/tags, collapse whitespace."""
+    import html as htmllib
+    page = re.sub(r"(?is)<(script|style|noscript)\b.*?</\1>", " ", page)
+    page = re.sub(r"(?i)<br\s*/?>|</(p|div|tr|li|h\d|td|th)>", "\n", page)
+    page = re.sub(r"<[^>]+>", " ", page)
+    page = htmllib.unescape(page)
+    lines = [re.sub(r"[ \t\xa0]+", " ", line).strip() for line in page.splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
+ATTEMPTS_RE = re.compile(r"^(\d+)\s*/\s*(\d+|Unlimited)$", re.IGNORECASE)
+COMPLETED_RE = re.compile(r"Completed\s*-\s*(\d+)", re.IGNORECASE)
+
+
+def parse_quiz_attempts(page_text: str, quiz_names: list[str]) -> dict[str, int]:
+    """Read attempt counts from a course's Quiz List page ("DevOps Essentials ... 1 / Unlimited").
+
+    The API won't show students their own attempts, but this page (the one you see in
+    POLITEMall) lists them: each quiz name is followed a line or two later by "N / limit"."""
+    lines = [line.strip() for line in page_text.splitlines()]
+    wanted = {_normalise(n): n for n in quiz_names}
+    counts: dict[str, int] = {}
+    for i, line in enumerate(lines):
+        key = _normalise(line)
+        if key not in wanted or key in counts:
+            continue
+        for nxt in lines[i + 1:i + 5]:
+            if _normalise(nxt) in wanted:   # reached the next quiz without finding a count
+                break
+            if m := ATTEMPTS_RE.match(nxt):
+                counts[key] = int(m.group(1))
+                break
+    return counts
+
+
 def _normalise(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", name.lower())
 
@@ -143,6 +184,8 @@ class SubmissionClient:
         self.base_url = base_url
         self.state_file = Path(session_dir) / "state.json"
         self._folders_cache: dict[int, list[dict]] = {}
+        self._quiz_cache: dict[int, list[dict]] = {}
+        self._attempt_cache: dict[int, dict[str, int] | None] = {}
         self._le_version: str | None = None
 
     def __enter__(self) -> "SubmissionClient":
@@ -194,6 +237,7 @@ class SubmissionClient:
         if not latest.get("le") or not latest.get("lp"):
             raise RuntimeError("POLITEMall did not report its API versions.")
         self._le_version = latest["le"]
+        self._lp_version = latest["lp"]
         # The versions list is public; whoami only works with a valid session.
         if self._get(f"/d2l/api/lp/{latest['lp']}/users/whoami") is None:
             raise SessionExpired("POLITEMall session expired. Run login.bat again.")
@@ -205,12 +249,88 @@ class SubmissionClient:
 
     # ---- public ------------------------------------------------------------
 
+    @property
+    def le(self) -> str:
+        return self._le_version
+
+    @property
+    def lp(self) -> str:
+        return self._lp_version
+
+    def get(self, path: str):
+        """Read-only GET of any POLITEMall API path with your session (None if not visible)."""
+        return self._get(path)
+
+    def page_text(self, path: str) -> tuple[int, str]:
+        """Read-only: open a normal POLITEMall page (as in your browser) and return its visible text."""
+        time.sleep(REQUEST_PAUSE_SECONDS)
+        resp = _page_get(self._page, path)
+        return resp["status"], html_to_text(resp["text"])
+
     def find_folder_id(self, ou: int, title: str) -> int | None:
         """For links without a folder id: match the assignment by name within the course."""
         wanted = _normalise(title)
         for folder in self._folders(ou):
             if _normalise(folder.get("Name", "")) == wanted:
                 return folder.get("Id")
+        return None
+
+    def quizzes(self, ou: int) -> list[dict]:
+        """All quizzes in a course (the API pages them)."""
+        if ou not in self._quiz_cache:
+            out, path = [], f"/d2l/api/le/{self._le_version}/{ou}/quizzes/"
+            while path:
+                page = self._get(path) or {}
+                out += page.get("Objects", [])
+                nxt = page.get("Next")
+                if nxt:
+                    parts = urlsplit(nxt)
+                    path = parts.path + (f"?{parts.query}" if parts.query else "")
+                else:
+                    path = None
+            self._quiz_cache[ou] = out
+        return self._quiz_cache[ou]
+
+    def folders(self, ou: int) -> list[dict]:
+        return self._folders(ou)
+
+    def find_quiz_id(self, ou: int, title: str) -> int | None:
+        wanted = _normalise(title)
+        for quiz in self.quizzes(ou):
+            if _normalise(quiz.get("Name", "")) == wanted:
+                return quiz.get("QuizId")
+        return None
+
+    def _attempts_from_quiz_list(self, ou: int) -> dict[str, int] | None:
+        if ou not in self._attempt_cache:
+            status, text = self.page_text(f"/d2l/lms/quizzing/user/quizzes_list.d2l?ou={ou}")
+            names = [q.get("Name", "") for q in self.quizzes(ou)]
+            self._attempt_cache[ou] = parse_quiz_attempts(text, names) if status == 200 else None
+        return self._attempt_cache[ou]
+
+    def has_completed_quiz(self, ou: int, quiz_id: int) -> bool | None:
+        """True if you've done the quiz, False if not, None if POLITEMall won't say.
+
+        1. The quiz-attempts API (blocked for students at RP, but may work elsewhere)
+        2. The course's Quiz List page: attempt counts for every quiz on one page
+        3. The quiz's own summary page: "Attempts: ... Completed - 1"
+        """
+        try:
+            data = self._get(f"/d2l/api/le/{self._le_version}/{ou}/quizzes/{quiz_id}/attempts/")
+        except SessionExpired:  # POLITEMall answers blocked API calls with a login page
+            data = None
+        if data:
+            attempts = data.get("Objects", []) if isinstance(data, dict) else data
+            return any(a.get("Completed", True) is not False for a in attempts if isinstance(a, dict))
+
+        name = next((q.get("Name", "") for q in self.quizzes(ou) if q.get("QuizId") == quiz_id), None)
+        counts = self._attempts_from_quiz_list(ou)
+        if name and counts is not None and _normalise(name) in counts:
+            return counts[_normalise(name)] > 0
+
+        status, text = self.page_text(f"/d2l/lms/quizzing/user/quiz_summary.d2l?qi={quiz_id}&ou={ou}")
+        if status == 200 and (m := COMPLETED_RE.search(text)):
+            return int(m.group(1)) > 0
         return None
 
     def has_submitted(self, ou: int, db: int) -> bool | None:

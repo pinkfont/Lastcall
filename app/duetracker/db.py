@@ -10,6 +10,13 @@ from pathlib import Path
 
 from .parser import Deliverable
 
+# Stored as the due date of items that have none, so date queries keep working.
+NO_DATE = "9999-12-31T23:59:59+00:00"
+
+# Appended to queries on `deliverables` so modules the user switched off disappear everywhere.
+FOLLOWED = ("module_code NOT IN (SELECT p.module_code FROM module_prefs p "
+            "WHERE p.user_id = deliverables.user_id AND p.include = 0)")
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -46,6 +53,28 @@ CREATE TABLE IF NOT EXISTS module_aliases (
     user_id     INTEGER NOT NULL REFERENCES users(id),
     module_code TEXT NOT NULL,
     alias       TEXT NOT NULL,
+    PRIMARY KEY (user_id, module_code)
+);
+
+-- Announcements that mention deadlines ("⚠️ Possible deadline" alerts).
+CREATE TABLE IF NOT EXISTS announcements (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL REFERENCES users(id),
+    ext_id      TEXT NOT NULL,          -- POLITEMall's id: "<course>-<news id>"
+    module_code TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    posted_at   TEXT,
+    link        TEXT,
+    notified    INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (user_id, ext_id)
+);
+
+-- Which modules each user follows. Rows override automatic detection:
+-- include = 1 (always follow), include = 0 (never follow).
+CREATE TABLE IF NOT EXISTS module_prefs (
+    user_id     INTEGER NOT NULL REFERENCES users(id),
+    module_code TEXT NOT NULL,
+    include     INTEGER NOT NULL,
     PRIMARY KEY (user_id, module_code)
 );
 
@@ -91,6 +120,12 @@ class Store:
             self.conn.execute("ALTER TABLE users ADD COLUMN telegram_chat_id INTEGER")
             self.conn.commit()
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(deliverables)")}
+        if "source" not in cols:  # where the item came from: the calendar feed, or POLITEMall directly
+            self.conn.execute("ALTER TABLE deliverables ADD COLUMN source TEXT NOT NULL DEFAULT 'feed'")
+            self.conn.commit()
+        if "date_kind" not in cols:  # due | open_until (no due date, but closes) | none (no dates)
+            self.conn.execute("ALTER TABLE deliverables ADD COLUMN date_kind TEXT NOT NULL DEFAULT 'due'")
+            self.conn.commit()
         if "done_source" not in cols:
             self.conn.execute("ALTER TABLE deliverables ADD COLUMN done_source TEXT")
             self.conn.execute("UPDATE deliverables SET done_source = 'manual' WHERE done = 1")
@@ -173,7 +208,7 @@ class Store:
 
             # Upcoming items that vanished from the feed (lecturer deleted/hid them).
             for row in self.conn.execute(
-                "SELECT uid, title, due_at FROM deliverables WHERE user_id = ? AND removed = 0",
+                "SELECT uid, title, due_at FROM deliverables WHERE user_id = ? AND removed = 0 AND source = 'feed'",
                 (user_id,),
             ).fetchall():
                 if row["uid"] not in seen_uids and datetime.fromisoformat(row["due_at"]) >= now:
@@ -189,7 +224,8 @@ class Store:
 
     def upcoming(self, user_id: int, now: datetime, until: datetime | None = None,
                  include_done: bool = False) -> list[sqlite3.Row]:
-        sql = "SELECT * FROM deliverables WHERE user_id = ? AND removed = 0 AND due_at >= ?"
+        sql = ("SELECT * FROM deliverables WHERE user_id = ? AND removed = 0 AND date_kind != 'none'"
+               f" AND {FOLLOWED} AND due_at >= ?")
         params: list = [user_id, now.isoformat()]
         if until is not None:
             sql += " AND due_at <= ?"
@@ -215,8 +251,9 @@ class Store:
     def assignments_to_check(self, user_id: int, since: datetime) -> list[sqlite3.Row]:
         """Not-done assignments due after `since` (includes recently overdue ones)."""
         return self.conn.execute(
-            """SELECT * FROM deliverables
-               WHERE user_id = ? AND kind = 'assignment' AND done = 0 AND removed = 0
+            f"""SELECT * FROM deliverables
+               WHERE user_id = ? AND kind IN ('assignment', 'quiz') AND done = 0 AND removed = 0
+                 AND {FOLLOWED}
                  AND COALESCE(done_source, '') != 'user_undo'
                  AND due_at >= ?
                ORDER BY due_at""",
@@ -285,6 +322,8 @@ class Store:
                       d.module_name, d.title, d.kind AS item_kind, d.due_at, d.link, d.done
                FROM notifications n JOIN deliverables d ON d.id = n.deliverable_id
                WHERE n.user_id = ? AND n.sent_at IS NULL
+                 AND d.module_code NOT IN (SELECT p.module_code FROM module_prefs p
+                                           WHERE p.user_id = d.user_id AND p.include = 0)
                ORDER BY n.id""",
             (user_id,),
         ).fetchall()
@@ -302,8 +341,8 @@ class Store:
     def history(self, user_id: int, since: datetime, now: datetime) -> list[sqlite3.Row]:
         """Completed since `since`, plus overdue items never marked done. Newest first."""
         return self.conn.execute(
-            """SELECT * FROM deliverables
-               WHERE user_id = ? AND removed = 0 AND (
+            f"""SELECT * FROM deliverables
+               WHERE user_id = ? AND removed = 0 AND {FOLLOWED} AND (
                      (done = 1 AND julianday(done_at) >= julianday(?))
                   OR (done = 0 AND julianday(due_at) < julianday(?) AND julianday(due_at) >= julianday(?)))
                ORDER BY julianday(COALESCE(done_at, due_at)) DESC""",
@@ -312,7 +351,7 @@ class Store:
 
     def recently_done(self, user_id: int, since: datetime, limit: int = 20) -> list[sqlite3.Row]:
         return self.conn.execute(
-            """SELECT * FROM deliverables WHERE user_id = ? AND done = 1
+            f"""SELECT * FROM deliverables WHERE user_id = ? AND done = 1 AND {FOLLOWED}
                  AND julianday(done_at) >= julianday(?)
                ORDER BY julianday(done_at) DESC LIMIT ?""",
             (user_id, since.isoformat(), limit),
@@ -321,10 +360,96 @@ class Store:
     def open_items(self, user_id: int, since: datetime, until: datetime) -> list[sqlite3.Row]:
         """Not done, due between `since` (recently overdue) and `until`. For the picker."""
         return self.conn.execute(
-            """SELECT * FROM deliverables WHERE user_id = ? AND done = 0 AND removed = 0
-                 AND due_at >= ? AND due_at <= ? ORDER BY due_at""",
+            f"""SELECT * FROM deliverables WHERE user_id = ? AND done = 0 AND removed = 0 AND {FOLLOWED}
+                 AND ((due_at >= ? AND due_at <= ?) OR date_kind = 'none') ORDER BY due_at""",
             (user_id, since.isoformat(), until.isoformat()),
         ).fetchall()
+
+    # ---- items read directly from POLITEMall ------------------------------------
+
+    def undated(self, user_id: int) -> list[sqlite3.Row]:
+        """Items with no dates at all ("📌 No deadline set"), not done."""
+        return self.conn.execute(
+            f"""SELECT * FROM deliverables WHERE user_id = ? AND date_kind = 'none'
+                 AND done = 0 AND removed = 0 AND {FOLLOWED} ORDER BY module_code, title""", (user_id,)).fetchall()
+
+    def sync_api(self, user_id: int, items: list, now: datetime, alert_new: bool) -> list:
+        """Upsert items read straight from POLITEMall (not in the calendar feed).
+
+        `items` are ApiItem objects. Returns the newly added ones. Items that disappear
+        from POLITEMall (deleted or hidden by the lecturer) are marked removed."""
+        stamp, seen, new = now.isoformat(), set(), []
+        with self.conn:
+            for it in items:
+                seen.add(it.uid)
+                due = it.due_at.isoformat() if it.due_at else NO_DATE
+                row = self.conn.execute("SELECT id FROM deliverables WHERE user_id = ? AND uid = ?",
+                                        (user_id, it.uid)).fetchone()
+                if row is None:
+                    cur = self.conn.execute(
+                        """INSERT INTO deliverables (user_id, uid, module_code, module_name, title, kind,
+                               due_at, link, source, date_kind, first_seen, last_seen)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'api', ?, ?, ?)""",
+                        (user_id, it.uid, it.module_code, it.module_name, it.title, it.kind, due,
+                         it.link, it.date_kind, stamp, stamp))
+                    new.append(it)
+                    if alert_new and (it.date_kind == "none" or (it.due_at and it.due_at >= now)):
+                        self.conn.execute(
+                            """INSERT OR IGNORE INTO notifications (user_id, deliverable_id, kind, created_at)
+                               VALUES (?, ?, 'new', ?)""", (user_id, cur.lastrowid, stamp))
+                else:
+                    self.conn.execute(
+                        """UPDATE deliverables SET module_code = ?, module_name = ?, title = ?, kind = ?,
+                               due_at = ?, link = ?, date_kind = ?, removed = 0, last_seen = ?
+                           WHERE id = ?""",
+                        (it.module_code, it.module_name, it.title, it.kind, due, it.link, it.date_kind,
+                         stamp, row["id"]))
+            for row in self.conn.execute(
+                    "SELECT uid FROM deliverables WHERE user_id = ? AND source = 'api' AND removed = 0",
+                    (user_id,)).fetchall():
+                if row["uid"] not in seen:
+                    self.conn.execute("UPDATE deliverables SET removed = 1 WHERE user_id = ? AND uid = ?",
+                                      (user_id, row["uid"]))
+        return new
+
+    # ---- announcements ---------------------------------------------------------
+
+    def add_announcements(self, user_id: int, found: list[dict]) -> int:
+        """Store deadline-like announcements. The first time, existing ones are recorded
+        silently (no alert flood); after that, new ones become pending alerts."""
+        first = self.conn.execute("SELECT COUNT(*) FROM announcements WHERE user_id = ?",
+                                  (user_id,)).fetchone()[0] == 0
+        added = 0
+        with self.conn:
+            for a in found:
+                cur = self.conn.execute(
+                    """INSERT OR IGNORE INTO announcements
+                           (user_id, ext_id, module_code, title, posted_at, link, notified)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (user_id, a["ext_id"], a["module_code"], a["title"], a.get("posted_at"),
+                     a.get("link"), 1 if first else 0))
+                added += cur.rowcount
+        return 0 if first else added
+
+    def pending_announcements(self, user_id: int) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            """SELECT * FROM announcements a WHERE user_id = ? AND notified = 0
+                 AND module_code NOT IN (SELECT p.module_code FROM module_prefs p
+                                         WHERE p.user_id = a.user_id AND p.include = 0)
+               ORDER BY posted_at""",
+            (user_id,)).fetchall()
+
+    def ack_announcement(self, user_id: int, ann_id: int) -> bool:
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE announcements SET notified = 1 WHERE user_id = ? AND id = ? AND notified = 0",
+                (user_id, ann_id))
+        return cur.rowcount == 1
+
+    def feed_module_codes(self, user_id: int, since: datetime) -> set[str]:
+        return {r[0] for r in self.conn.execute(
+            "SELECT DISTINCT module_code FROM deliverables WHERE user_id = ? AND source = 'feed' AND due_at >= ?",
+            (user_id, since.isoformat()))}
 
     # ---- module names ----------------------------------------------------------
 
@@ -343,11 +468,27 @@ class Store:
                 self.conn.execute("DELETE FROM module_aliases WHERE user_id = ? AND module_code = ?",
                                   (user_id, module_code))
 
+    def module_prefs(self, user_id: int) -> dict[str, bool]:
+        return {r["module_code"]: bool(r["include"]) for r in self.conn.execute(
+            "SELECT module_code, include FROM module_prefs WHERE user_id = ?", (user_id,))}
+
+    def set_module_pref(self, user_id: int, module_code: str, include: bool | None) -> None:
+        """include=True/False overrides detection; None goes back to automatic."""
+        with self.conn:
+            if include is None:
+                self.conn.execute("DELETE FROM module_prefs WHERE user_id = ? AND module_code = ?",
+                                  (user_id, module_code))
+            else:
+                self.conn.execute(
+                    """INSERT INTO module_prefs (user_id, module_code, include) VALUES (?, ?, ?)
+                       ON CONFLICT (user_id, module_code) DO UPDATE SET include = excluded.include""",
+                    (user_id, module_code, int(include)))
+
     def modules(self, user_id: int, since: datetime) -> list[sqlite3.Row]:
         """Modules with something due since `since` (i.e. this semester's, not old ones)."""
         return self.conn.execute(
             """SELECT module_code, MAX(module_name) AS module_name FROM deliverables
-               WHERE user_id = ? AND due_at >= ?
+               WHERE user_id = ? AND removed = 0 AND due_at >= ?
                GROUP BY module_code ORDER BY module_code""",
             (user_id, since.isoformat()),
         ).fetchall()

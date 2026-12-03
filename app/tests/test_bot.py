@@ -177,7 +177,7 @@ def test_empty_undo_picker(world):
     async def s(bot, tg):
         await bot.handle_update(msg(OWNER, BTN_UNDO))
         return tg.sent[-1]["text"]
-    assert run(s, world) == "Nothing completed in the last 30 days."
+    assert run(s, world) == "Nothing completed in the last 14 days."
 
 
 def test_cancel_removes_picker(world):
@@ -287,3 +287,58 @@ def test_rename_says_when_shortened(world):
         return tg.sent[-1]["text"], (await bot.api.modules())[0]["alias"]
     text, alias = run(s, world)
     assert "(shortened to 30 characters)" in text and len(alias) <= 30
+
+
+# ---- slim menu, ☰ More and /modules --------------------------------------------------
+
+def test_menu_has_four_buttons_and_more_lists_commands(world):
+    from duetracker.telegram_bot import BTN_MORE
+    async def s(bot, tg):
+        await bot.handle_update(msg(OWNER, BTN_MORE))
+        return tg.sent[-1]
+    out = run(s, world)
+    assert [b["text"] for row in MENU["keyboard"] for b in row] == ["📋 Due", "📅 Due 30", "🔄 Sync", "☰ More"]
+    for cmd in ("/history", "/complete", "/undo", "/rename", "/modules", "/help"):
+        assert cmd in out["text"]
+
+
+def test_old_buttons_and_commands_still_work(world):
+    async def s(bot, tg):
+        await bot.handle_update(msg(OWNER, BTN_HISTORY))      # someone with the old keyboard
+        await bot.handle_update(msg(OWNER, "/history"))
+        return [m["text"] for m in tg.sent[-2:]]
+    assert all(t.startswith("🕘") for t in run(s, world))
+
+
+def test_modules_screen_toggles_a_module(world):
+    async def s(bot, tg):
+        await bot.handle_update(msg(OWNER, "/modules"))
+        first = tg.sent[-1]
+        await bot.handle_update(tap(OWNER, "follow:C999"))       # switch off
+        off_screen = tg.edits[-1]
+        due = (await bot.api.deliverables(30))
+        await bot.handle_update(tap(OWNER, "follow:C999"))       # back on
+        return first, off_screen, due, tg.answers, await bot.api.deliverables(30)
+    first, off_screen, due_off, answers, due_on = run(s, world)
+    assert first["markup"]["inline_keyboard"][0][0]["text"].startswith("✅ C999")
+    assert off_screen["markup"]["inline_keyboard"][0][0]["text"].startswith("❌ C999")
+    assert due_off == [] and len(due_on) == 3                  # switched-off module disappears from lists
+    assert answers == ["Switched off ❌", "Following ✅"]
+
+
+def test_add_a_module_by_code(world):
+    async def s(bot, tg):
+        await bot.handle_update(tap(OWNER, "addmod"))
+        await bot.handle_update(msg(OWNER, "c206"))
+        return tg.sent[-1]["text"], {m["code"]: m for m in await bot.api.modules()}
+    text, mods = run(s, world)
+    assert "follow <b>C206</b>" in text
+    assert mods["C206"]["following"] and mods["C206"]["choice"] == "on"
+
+
+def test_rename_picker_skips_switched_off_modules(world):
+    async def s(bot, tg):
+        await bot.api.follow("C999", False)
+        await bot.handle_update(msg(OWNER, "/rename"))
+        return tg.sent[-1]["text"]
+    assert run(s, world) == "No modules found yet. Try 🔄 Sync first."

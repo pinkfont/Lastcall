@@ -10,11 +10,11 @@ from zoneinfo import ZoneInfo
 from .db import Store, SyncResult
 from .fetcher import fetch_feed
 from .parser import parse_feed
-from .politemall_api import ids_from_link
+from .politemall_api import ids_from_link, quiz_id_from_link
 
-# Check the same window History shows (30 days), so past work that was submitted
+# Check the same window History shows (14 days), so past work that was submitted
 # isn't listed as incomplete just because it was never checked.
-LOOKBACK = timedelta(days=30)
+LOOKBACK = timedelta(days=14)
 
 
 def sync_user(store: Store, user_id: int, feed_source: str, tz: str,
@@ -27,6 +27,8 @@ def sync_user(store: Store, user_id: int, feed_source: str, tz: str,
 class SubmissionSource(Protocol):
     def find_folder_id(self, ou: int, title: str) -> int | None: ...
     def has_submitted(self, ou: int, db: int) -> bool | None: ...
+    def find_quiz_id(self, ou: int, title: str) -> int | None: ...
+    def has_completed_quiz(self, ou: int, quiz_id: int) -> bool | None: ...
 
 
 @dataclass
@@ -36,6 +38,9 @@ class AutoDoneResult:
     unknown: int = 0  # couldn't tell (no ids found, or no access)
     status: str = "ok"  # ok | not_logged_in | expired | error
     error: str = ""
+    new_items: list[str] = field(default_factory=list)   # found outside the calendar
+    items: list = field(default_factory=list)              # ApiItems, for pushing to a server
+    announcements: list = field(default_factory=list)      # deadline-like announcements
 
 
 def check_submissions(store: Store, user_id: int, client: SubmissionSource,
@@ -44,13 +49,21 @@ def check_submissions(store: Store, user_id: int, client: SubmissionSource,
     result = AutoDoneResult()
     for row in store.assignments_to_check(user_id, now - LOOKBACK):
         ou, db = ids_from_link(row["link"])
-        if ou is not None and db is None:
-            db = client.find_folder_id(ou, row["title"])
-        if ou is None or db is None:
+        if row["kind"] == "quiz":
+            item_id = quiz_id_from_link(row["link"])
+            if ou is not None and item_id is None:
+                item_id = client.find_quiz_id(ou, row["title"])
+            check = client.has_completed_quiz
+        else:
+            item_id = db
+            if ou is not None and item_id is None:
+                item_id = client.find_folder_id(ou, row["title"])
+            check = client.has_submitted
+        if ou is None or item_id is None:
             result.unknown += 1
             continue
 
-        submitted = client.has_submitted(ou, db)
+        submitted = check(ou, item_id)
         result.checked += 1
         if submitted is None:
             result.unknown += 1
@@ -61,6 +74,28 @@ def check_submissions(store: Store, user_id: int, client: SubmissionSource,
     return result
 
 
+def read_courses(store: Store, user_id: int, client, base_url: str, now: datetime):
+    """Pull assignments/quizzes/announcements straight from POLITEMall into the database."""
+    from .courses import collect
+
+    feed_rows = store.conn.execute(
+        "SELECT link, title, module_code, due_at FROM deliverables WHERE user_id = ? AND source = 'feed'",
+        (user_id,)).fetchall()
+    items, news, names = collect(client, feed_rows, base_url, now, store.module_prefs(user_id))
+    store.set_meta(f"courses:{user_id}", "\n".join(names))
+    new = apply_course_data(store, user_id, items, news, now)
+    return items, news, new
+
+
+def apply_course_data(store: Store, user_id: int, items: list, news: list, now: datetime) -> list:
+    """Store items + announcements. The first run is silent (no alerts for what already exists)."""
+    seeded = store.get_meta(f"api_seeded:{user_id}") == "1"
+    new = store.sync_api(user_id, items, now, alert_new=seeded)
+    store.set_meta(f"api_seeded:{user_id}", "1")
+    store.add_announcements(user_id, news)
+    return new if seeded else []
+
+
 def auto_done(store: Store, user_id: int, base_url: str, session_dir: str,
               now: datetime) -> AutoDoneResult:
     """Run the POLITEMall submission check if a login session exists. Never raises."""
@@ -68,7 +103,11 @@ def auto_done(store: Store, user_id: int, base_url: str, session_dir: str,
 
     try:
         with SubmissionClient(base_url, session_dir) as client:
-            return check_submissions(store, user_id, client, now)
+            items, news, new = read_courses(store, user_id, client, base_url, now)
+            result = check_submissions(store, user_id, client, now)
+            result.items, result.announcements = items, news
+            result.new_items = [f"{i.module_code} {i.title}" for i in new]
+            return result
     except NotLoggedIn:
         return AutoDoneResult(status="not_logged_in")
     except SessionExpired:
