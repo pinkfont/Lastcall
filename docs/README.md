@@ -4,18 +4,36 @@
 
 A deadline tracker for Singapore polytechnic students. It pulls your deliverables
 straight from **POLITEMall** (Brightspace) so you never have to check each module
-page for what's due. (In the code, the Python package and folder are named `duetracker`.)
+page for what's due.
+
+![The iPhone widget in two sizes, showing the next deadline, days left and a page counter](images/widget.png)
+
+**What you get**
+
+- **Telegram bot:** lists, reminders and marking work done, on your phone
+- **Automatic ticks:** work you've submitted on POLITEMall is marked done for you
+- **Google Calendar:** your deadlines in a separate calendar, with a ✓ on finished work
+- **iPhone widget:** your next deadline on the Home Screen, with your own photo behind it
+
+The calendar and the widget are optional. Everything runs on your own Windows laptop.
+
+**[Set it up step by step →](SETUP.md)**
+
+This is what the bot sends when you tap 📋 Due (made-up tasks):
 
 ```
-$ python -m duetracker due
-3 due in the next 7 days:
+📋 Due in the next 7 days (3)
 
-[ ] #114  C207    Week 6 - Deliverables Submissions
-           Assignment · Sun 29 Nov, 11:59 PM (in 3d 12h)
-[ ] #115  C207    Week 6 Deliverables
-           Assignment · Sun 29 Nov, 11:59 PM (in 3d 12h)
-[ ] #116  C210    Week 06 Deliverables
-           Assignment · Sun 29 Nov, 11:59 PM (in 3d 12h)
+Programming · Lab 5 Submission
+Tue 29 Dec, 11:59 PM · in 3d 14h
+
+Database · Quiz 2: Joins
+Wed 30 Dec, 11:59 PM · in 4d 14h
+
+Networking · Subnetting Worksheet
+Thu 31 Dec, 11:59 PM · in 5d 14h
+
+📌 2 more with no deadline set (see 📅 Due 30)
 ```
 
 ## Why
@@ -38,11 +56,15 @@ POLITEMall calendar feed (.ics)
         ▼
   api.py (FastAPI)     REST API + background scheduler (sync every 2h)
         ▼
-  telegram_bot.py      /due · /done · ✅ buttons · reminders     (web app: planned)
+  telegram_bot.py      lists · ✅ tick-off · reminders
+  gcal.py              copy to a separate Google Calendar (optional)
+  gist.py              copy to a secret GitHub Gist → iPhone widget (optional)
   cli.py               local use
 
  politemall_api.py     your own login session → "has this been submitted?"
 ```
+
+In the code, the Python package is named `duetracker`.
 
 ### Beyond the calendar feed
 
@@ -104,7 +126,7 @@ were actual deliverables**. The parser deals with:
 
 ## REST API
 
-One backend for every client (Telegram bot, web app, CLI). Run it with
+One backend for every client. Run it with
 `python -m duetracker serve` (or `serve.bat`); interactive docs are at `/docs`.
 
 | Method | Endpoint | Purpose |
@@ -192,18 +214,19 @@ config/    .env (your settings, git-ignored) · .env.example
 data/      database, saved POLITEMall login, logs (git-ignored)
 deploy/    Dockerfile · compose.yaml (app + Caddy HTTPS) · install.sh · update.sh
 widget/    the iPhone Home Screen widget
-docs/      this README · DEPLOY.md · GOOGLE_CALENDAR.md · GIST.md
+docs/      this README · SETUP.md · DEPLOY.md · GOOGLE_CALENDAR.md · GIST.md
 ```
 
 ## Setup
 
+On Windows, follow the [step-by-step guide](SETUP.md). For other systems or development:
+
 ```bash
 pip install -r app/requirements.txt
-cp config/.env.example config/.env
+cp config/.env.example config/.env     # then paste your feed link as FEED_URL
 ```
 
-Get your feed link: **POLITEMall → Calendar → Subscribe → "All Calendars and Tasks"**,
-then paste it into `config/.env` as `FEED_URL`.
+Get the feed link from **POLITEMall → Calendar → Subscribe → "All Calendars and Tasks"**.
 
 > The link contains a private token. Anyone with it can read your calendar.
 > Keep it in `config/.env` (git-ignored), and press **Reset** in POLITEMall if it ever leaks.
@@ -225,7 +248,24 @@ python -m duetracker due --all
 python -m duetracker done 114          # mark as submitted
 python -m duetracker undo 114
 python -m duetracker serve             # REST API + scheduler
+python -m duetracker calendar          # set up the Google Calendar mirror
+python -m duetracker gist              # set up the Gist upload for the widget
+python -m duetracker photo             # choose the widget's background photo
 python -m duetracker audit             # read-only: what POLITEMall has that Lastcall doesn't track
+```
+
+What `due` prints:
+
+```
+$ python -m duetracker due
+3 due in the next 7 days:
+
+[ ] #114  C207    Week 6 - Deliverables Submissions
+           Assignment · Sun 29 Nov, 11:59 PM (in 3d 12h)
+[ ] #115  C207    Week 6 Deliverables
+           Assignment · Sun 29 Nov, 11:59 PM (in 3d 12h)
+[ ] #116  C210    Week 06 Deliverables
+           Assignment · Sun 29 Nov, 11:59 PM (in 3d 12h)
 ```
 
 ## Tests
