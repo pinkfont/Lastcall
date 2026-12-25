@@ -84,6 +84,14 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT
 );
 
+-- What was last sent to Google Calendar, so only changes are sent again.
+CREATE TABLE IF NOT EXISTS gcal_events (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    uid     TEXT NOT NULL,              -- the deliverable's uid
+    digest  TEXT NOT NULL,
+    PRIMARY KEY (user_id, uid)
+);
+
 -- Messages waiting to be delivered (by the Telegram bot, the web app, ...).
 CREATE TABLE IF NOT EXISTS notifications (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -450,6 +458,34 @@ class Store:
         return {r[0] for r in self.conn.execute(
             "SELECT DISTINCT module_code FROM deliverables WHERE user_id = ? AND source = 'feed' AND due_at >= ?",
             (user_id, since.isoformat()))}
+
+    # ---- Google Calendar mirror --------------------------------------------------
+
+    def gcal_items(self, user_id: int, since: datetime) -> list[sqlite3.Row]:
+        """Everything dated from `since` on, done or not, that belongs in the calendar."""
+        return self.conn.execute(
+            f"""SELECT * FROM deliverables WHERE user_id = ? AND removed = 0 AND date_kind != 'none'
+                 AND {FOLLOWED} AND julianday(due_at) >= julianday(?) ORDER BY due_at""",
+            (user_id, since.isoformat())).fetchall()
+
+    def gcal_sent(self, user_id: int) -> dict[str, str]:
+        return {r["uid"]: r["digest"] for r in self.conn.execute(
+            "SELECT uid, digest FROM gcal_events WHERE user_id = ?", (user_id,))}
+
+    def gcal_stale(self, user_id: int) -> list[str]:
+        """Sent earlier, but since removed, left without a date, or in a module switched off."""
+        return [r[0] for r in self.conn.execute(
+            f"""SELECT uid FROM gcal_events WHERE user_id = ? AND uid NOT IN (
+                  SELECT uid FROM deliverables WHERE user_id = ? AND removed = 0
+                    AND date_kind != 'none' AND {FOLLOWED})""", (user_id, user_id))]
+
+    def set_gcal_sent(self, user_id: int, uid: str, digest: str | None) -> None:
+        with self.conn:
+            if digest is None:
+                self.conn.execute("DELETE FROM gcal_events WHERE user_id = ? AND uid = ?", (user_id, uid))
+            else:
+                self.conn.execute("INSERT OR REPLACE INTO gcal_events (user_id, uid, digest) VALUES (?, ?, ?)",
+                                  (user_id, uid, digest))
 
     # ---- module names ----------------------------------------------------------
 

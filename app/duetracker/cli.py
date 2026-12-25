@@ -3,6 +3,9 @@
     python -m duetracker login           sign in once so submissions can be detected
     python -m duetracker sync            pull the feed, report changes, auto-tick submitted work
     python -m duetracker serve           run the REST API + scheduler (docs at /docs)
+    python -m duetracker calendar        mirror deadlines to Google Calendar (setup)
+    python -m duetracker gist            upload deadlines to a secret GitHub Gist (setup)
+    python -m duetracker photo           choose the phone widget's background photo
     python -m duetracker due             what's due in the next 7 days
     python -m duetracker due --days 30   ...or any window (--all for everything upcoming)
     python -m duetracker done 12         mark item 12 as submitted
@@ -16,6 +19,7 @@ import sys
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from . import gcal, gist, photo
 from .config import load_settings
 from .db import Store
 from .fetcher import FeedError
@@ -37,6 +41,9 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("login", help="sign in to POLITEMall so submissions can be detected")
     sub.add_parser("serve", help="run the REST API and scheduler")
+    sub.add_parser("calendar", help="mirror deadlines to a separate Google Calendar (setup)")
+    sub.add_parser("gist", help="upload deadlines to a secret GitHub Gist (setup)")
+    sub.add_parser("photo", help="choose the phone widget's background photo")
     sub.add_parser("audit", help="list POLITEMall items Lastcall doesn't track yet (read-only)")
     probe = sub.add_parser("probe", help="diagnostics: what POLITEMall shows about courses and quiz pages")
     probe.add_argument("--course", default="C206")
@@ -72,6 +79,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"API running at http://{settings.host}:{settings.port}  (docs: /docs). Ctrl+C to stop.")
             uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_level="info")
             return 0
+
+        if args.command == "calendar":
+            return gcal.setup(store, user_id, settings, now)
+
+        if args.command == "gist":
+            return gist.setup(store, user_id, settings, now)
+
+        if args.command == "photo":
+            return photo.setup(store, user_id, settings, now)
 
         if args.command == "audit":
             return _audit(store, user_id, settings)
@@ -111,10 +127,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  REMOVED    {title}")
             if not (result.new or result.rescheduled or result.removed):
                 print("  No changes.")
+            check = "off"
             if not args.no_submissions:
                 _pull_module_prefs(store, user_id, settings)
                 result = _auto_done(store, user_id, settings, now)
                 _push_auto_done(store, user_id, settings, result.status, result)
+                check = result.status
+            calendar = gcal.push_safely(store, user_id, settings, now, check)
+            if calendar != "off":
+                print("Google Calendar updated." if calendar == "ok" else f"Google Calendar: {calendar}")
+            uploaded = gist.push_safely(store, user_id, settings, now, check)
+            if uploaded != "off":
+                print("GitHub Gist updated." if uploaded == "ok" else f"GitHub Gist: {uploaded}")
 
         elif args.command == "due":
             until = None if args.all else now + timedelta(days=args.days)
@@ -143,6 +167,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             verb = "Marked done" if args.command == "done" else "Unmarked"
             print(f"{verb}: {row['module_code']} {row['title']}")
+            gcal.push_safely(store, user_id, settings, now)
+            gist.push_safely(store, user_id, settings, now)
             if args.command == "undo" and row["kind"] == "assignment":
                 print("(Auto-done won't tick it again. Mark it done yourself when it's finished.)")
         return 0

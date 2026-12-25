@@ -1,0 +1,32 @@
+{
+ "name": "Lastcall Deadlines",
+ "prompt": "Home Screen widget for my Lastcall deadlines, with my own photo as the whole background and the texts over a very see-through box. It loads the deadlines and the photo's link from the Gist that Lastcall uploads. It shows the next deadline and time left, the ones after it, late work, and a warning if the last sync is old or the POLITEMall login has expired. In small and medium the class name stands in bold above the deliverable, with a counter like 1/20. With no photo it draws a sky",
+ "look": {
+  "level": 2,
+  "style": "Photo and box",
+  "idea": "How long until the next deadline",
+  "hero": "The days left in a see-through box beside the photo's subject",
+  "archetype": "picture",
+  "palette": "the photo's blue sky, a see-through dark box, white ink, pink number",
+  "type": "rounded"
+ },
+ "hosts": [
+  "gist.githubusercontent.com",
+  "i.ibb.co"
+ ],
+ "location": false,
+ "settings": [],
+ "connector": null,
+ "updates": [
+  {
+   "kind": "poll",
+   "origin": "inferred",
+   "minutes": 30
+  },
+  {
+   "kind": "clock",
+   "origin": "inferred",
+   "every": 60
+  }
+ ]
+}

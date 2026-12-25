@@ -170,15 +170,29 @@ Four buttons are pinned under the chat; less-used actions are `/` commands, list
 
 Create a bot with [@BotFather](https://t.me/BotFather) and put its token in `config/.env`.
 
+## Google Calendar mirror (optional)
+
+Lastcall can copy deadlines into a separate Google Calendar on every sync, with `✓` on
+finished work, so phone widgets and calendar apps can show them. Setup:
+[GOOGLE_CALENDAR.md](GOOGLE_CALENDAR.md).
+
+## GitHub Gist upload (optional)
+
+Lastcall can also upload deadlines to one secret (unlisted) Gist after every sync, so a phone
+widget can load them from a web link. Anyone with the link can read it. Setup:
+[GIST.md](GIST.md). `photo.bat` sets the widget's background photo; the widget itself is in
+[widget/](../widget).
+
 ## Project layout
 
 ```
-setup.bat  login.bat  due.bat  serve.bat  autosync.bat  audit.bat   double-click commands (Windows)
+setup.bat  login.bat  due.bat  serve.bat  autosync.bat  audit.bat  calendar.bat  gist.bat  photo.bat   double-click commands (Windows)
 app/       duetracker/ (code) · tests/ · requirements*.txt · tools/ · .venv/
 config/    .env (your settings, git-ignored) · .env.example
 data/      database, saved POLITEMall login, logs (git-ignored)
 deploy/    Dockerfile · compose.yaml (app + Caddy HTTPS) · install.sh · update.sh
-docs/      this README · DEPLOY.md
+widget/    the iPhone Home Screen widget
+docs/      this README · DEPLOY.md · GOOGLE_CALENDAR.md · GIST.md
 ```
 
 ## Setup
@@ -237,4 +251,6 @@ above. No real student data is committed.
 - [x] Telegram bot: menu, clean lists, history, pickers, module renaming, alerts
 - [x] Deployment: Docker + Caddy (auto HTTPS) on a Linux server; the laptop pushes
       submission checks every 2 hours via a background task
+- [x] Google Calendar mirror with finished work marked
+- [x] GitHub Gist upload for the phone widget, with an own background photo
 - [ ] Multi-user onboarding (paste your own feed link)

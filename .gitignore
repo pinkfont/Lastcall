@@ -1,5 +1,6 @@
 # secrets
 config/.env
+config/*.json
 .env
 
 # personal data: database, saved POLITEMall login, debug logs, real feeds

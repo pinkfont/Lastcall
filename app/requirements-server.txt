@@ -2,6 +2,7 @@
 # (your laptop does the submission check and pushes the results).
 icalendar>=6.0
 requests>=2.31
+google-auth>=2.30
 python-dotenv>=1.0
 fastapi>=0.110
 uvicorn>=0.29

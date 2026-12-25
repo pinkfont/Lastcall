@@ -15,10 +15,11 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Security
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Security
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
+from . import gcal, gist
 from .config import Settings, load_settings
 from .db import Store
 from .fetcher import FeedError
@@ -59,6 +60,8 @@ class SyncOut(BaseModel):
     reminders: int
     submitted: int = 0             # assignments newly ticked off from POLITEMall
     submission_check: str = "off"  # ok | not_logged_in | expired | error | off
+    calendar: str = "off"          # Google Calendar mirror: ok | off | what went wrong
+    gist: str = "off"              # GitHub Gist upload: ok | off | what went wrong
 
 
 class StatusOut(BaseModel):
@@ -179,7 +182,18 @@ def create_app(settings: Settings | None = None, run_scheduler: bool = True,
                 if a.status == "error":
                     log.warning("submission check failed: %s", a.error)
             status["last_sync"], status["submission_check"] = now, out.submission_check
+            out.calendar = gcal.push_safely(store, user_id, settings, now, out.submission_check)
+            out.gist = gist.push_safely(store, user_id, settings, now, out.submission_check)
             return out
+        finally:
+            store.close()
+
+    def update_copies(user_id: int) -> None:
+        """After a tick or undo, so the calendar and Gist don't wait for the next sync."""
+        store = Store(settings.db_path)
+        try:
+            gcal.push_safely(store, user_id, settings, datetime.now(tz))
+            gist.push_safely(store, user_id, settings, datetime.now(tz))
         finally:
             store.close()
 
@@ -225,17 +239,19 @@ def create_app(settings: Settings | None = None, run_scheduler: bool = True,
         return [_deliverable(r, aliases) for r in store.upcoming(user_id, now, until, include_done)]
 
     @app.post("/deliverables/{item_id}/done", response_model=DeliverableOut, dependencies=protected)
-    def mark_done(item_id: int, store: Store = Depends(store_dep), user_id: int = Depends(user_dep)):
+    def mark_done(item_id: int, background: BackgroundTasks, store: Store = Depends(store_dep), user_id: int = Depends(user_dep)):
         row = store.set_done(user_id, item_id, done=True, source="manual")
         if row is None:
             raise HTTPException(404, "No such deliverable")
+        background.add_task(update_copies, user_id)
         return _deliverable(row, store.aliases(user_id))
 
     @app.post("/deliverables/{item_id}/undo", response_model=DeliverableOut, dependencies=protected)
-    def undo(item_id: int, store: Store = Depends(store_dep), user_id: int = Depends(user_dep)):
+    def undo(item_id: int, background: BackgroundTasks, store: Store = Depends(store_dep), user_id: int = Depends(user_dep)):
         row = store.set_done(user_id, item_id, done=False)
         if row is None:
             raise HTTPException(404, "No such deliverable")
+        background.add_task(update_copies, user_id)
         return _deliverable(row, store.aliases(user_id))
 
     @app.post("/sync", response_model=SyncOut, dependencies=protected)

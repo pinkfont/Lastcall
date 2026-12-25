@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +28,10 @@ class Settings:
     submission_check: str = "local"  # local: this machine checks POLITEMall; remote: a laptop pushes results
     telegram_bot_token: str = ""
     notify_interval_seconds: int = 60
+    google_calendar_id: str = ""     # the separate calendar deadlines are mirrored to (optional)
+    gist_token: str = ""             # GitHub key that can only edit Gists (optional)
+    gist_id: str = ""                # the secret Gist deadlines are uploaded to
+    google_key_file: str = ""        # default: the service-account .json found in config/
 
 
 def load_settings() -> Settings:
@@ -56,7 +61,22 @@ def load_settings() -> Settings:
         submission_check=os.getenv("SUBMISSION_CHECK", "local").strip().lower(),
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         notify_interval_seconds=int(os.getenv("NOTIFY_INTERVAL_SECONDS", "60")),
+        google_calendar_id=os.getenv("GOOGLE_CALENDAR_ID", "").strip(),
+        google_key_file=os.getenv("GOOGLE_KEY_FILE", "").strip(),
+        gist_token=os.getenv("GIST_TOKEN", "").strip(),
+        gist_id=os.getenv("GIST_ID", "").strip(),
     )
+
+
+def save_setting(name: str, value: str, comment: str = "", env_file: Path = CONFIG_DIR / ".env") -> None:
+    """Set one line in config/.env and leave the rest as it is."""
+    text = env_file.read_text(encoding="utf-8") if env_file.exists() else ""
+    line = f"{name}={value}"
+    if re.search(rf"^{name}=.*$", text, re.M):
+        text = re.sub(rf"^{name}=.*$", lambda _: line, text, flags=re.M)
+    else:
+        text = text.rstrip("\n") + (f"\n\n# {comment}\n" if comment else "\n") + line + "\n"
+    env_file.write_text(text, encoding="utf-8")
 
 
 def _base_url(feed: str) -> str:
