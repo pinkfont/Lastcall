@@ -3,6 +3,7 @@ students later (onboarding) needs no schema change."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -111,6 +112,12 @@ class SyncResult:
     rescheduled: list[tuple[Deliverable, datetime]] = field(default_factory=list)  # (item, old due)
     removed: list[str] = field(default_factory=list)  # titles
     total_in_feed: int = 0
+    suspect: bool = False  # most deadlines vanished at once: nothing was removed
+
+
+# Lecturers delete a deadline or two. Losing at least this many AND over half of the
+# upcoming ones in a single sync looks like a broken feed instead.
+SUSPECT_DROP = 3
 
 
 class Store:
@@ -180,6 +187,7 @@ class Store:
         result = SyncResult(total_in_feed=len(items))
         stamp = now.isoformat()
         seen_uids = set()
+        result.suspect = self._looks_broken(user_id, items, now)
 
         with self.conn:
             for item in items:
@@ -214,6 +222,9 @@ class Store:
                      item.due_at.isoformat(), item.link, stamp, user_id, item.uid),
                 )
 
+            if result.suspect:
+                return result  # keep everything; what the feed did contain is saved above
+
             # Upcoming items that vanished from the feed (lecturer deleted/hid them).
             for row in self.conn.execute(
                 "SELECT uid, title, due_at FROM deliverables WHERE user_id = ? AND removed = 0 AND source = 'feed'",
@@ -227,6 +238,43 @@ class Store:
                     result.removed.append(row["title"])
 
         return result
+
+    def _looks_broken(self, user_id: int, items: list[Deliverable], now: datetime) -> bool:
+        """Compares how many there are, not which ones, so new UIDs for the same work don't count."""
+        rows = self.conn.execute(
+            "SELECT uid, due_at, done FROM deliverables WHERE user_id = ? AND removed = 0 AND source = 'feed'",
+            (user_id,)).fetchall()
+        if not items:
+            return bool(rows)  # past work stays in the feed, so it's never empty once it had something
+        done = {r["uid"] for r in rows if r["done"]}
+        known = {r["uid"] for r in rows if datetime.fromisoformat(r["due_at"]) >= now} - done
+        found = sum(1 for i in items if i.uid in known or (i.due_at >= now and i.uid not in done))
+        return len(known) - found >= SUSPECT_DROP and found * 2 < len(known)
+
+    # ---- feed health (for the Telegram warning) ------------------------------
+
+    def feed_health(self, user_id: int) -> dict | None:
+        """None while the feed works, else {fails, since, reason, warned}."""
+        value = self.get_meta(f"feed_health:{user_id}")
+        return json.loads(value) if value else None
+
+    def feed_failed(self, user_id: int, reason: str, now: datetime) -> None:
+        health = self.feed_health(user_id) or {"fails": 0, "since": now.isoformat(), "warned": None}
+        health["fails"] += 1
+        if health["warned"] == "unreachable" != reason:
+            health["warned"] = None  # "nothing you need to do" no longer holds, so warn again
+        health["reason"] = reason
+        self.set_meta(f"feed_health:{user_id}", json.dumps(health))
+
+    def feed_ok(self, user_id: int) -> None:
+        if self.feed_health(user_id):
+            self.set_meta(f"feed_health:{user_id}", "")
+
+    def feed_warned(self, user_id: int) -> None:
+        """The owner has been told; stay quiet until the feed recovers."""
+        health = self.feed_health(user_id)
+        if health and not health["warned"]:
+            self.set_meta(f"feed_health:{user_id}", json.dumps(health | {"warned": health["reason"]}))
 
     # ---- queries -----------------------------------------------------------
 

@@ -11,7 +11,12 @@ TIMEOUT_SECONDS = 30
 
 
 class FeedError(RuntimeError):
-    pass
+    """`reason` decides what the Telegram warning advises:
+    link (probably a stale link) | unreachable (no answer, or POLITEMall is down) | unreadable."""
+
+    def __init__(self, message: str, reason: str = "link"):
+        super().__init__(message)
+        self.reason = reason
 
 
 def mask_url(url: str) -> str:
@@ -29,7 +34,11 @@ def fetch_feed(source: str) -> str:
                 headers={"User-Agent": "Lastcall/0.1 (personal deadline tracker)"},
             )
         except requests.RequestException as exc:
-            raise FeedError(f"Could not reach {mask_url(source)}: {exc.__class__.__name__}") from None
+            raise FeedError(f"Could not reach {mask_url(source)}: {exc.__class__.__name__}",
+                            reason="unreachable") from None
+        if resp.status_code >= 500 or resp.status_code == 429:
+            raise FeedError(f"POLITEMall is having problems (HTTP {resp.status_code}). Try again later.",
+                            reason="unreachable")
         if resp.status_code != 200:
             raise FeedError(
                 f"Feed returned HTTP {resp.status_code} for {mask_url(source)}. "

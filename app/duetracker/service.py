@@ -8,7 +8,7 @@ from typing import Protocol
 from zoneinfo import ZoneInfo
 
 from .db import Store, SyncResult
-from .fetcher import fetch_feed
+from .fetcher import FeedError, fetch_feed
 from .parser import parse_feed
 from .politemall_api import ids_from_link, quiz_id_from_link
 
@@ -20,8 +20,22 @@ LOOKBACK = timedelta(days=14)
 def sync_user(store: Store, user_id: int, feed_source: str, tz: str,
               now: datetime | None = None) -> SyncResult:
     now = now or datetime.now(ZoneInfo(tz))
-    items = parse_feed(fetch_feed(feed_source), tz=tz)
-    return store.sync(user_id, items, now)
+    try:
+        text = fetch_feed(feed_source)
+        try:
+            items = parse_feed(text, tz=tz)
+        except Exception as exc:
+            raise FeedError(f"The calendar feed couldn't be read ({exc.__class__.__name__}). "
+                            "POLITEMall may have changed its format.", reason="unreadable") from exc
+    except FeedError as exc:
+        store.feed_failed(user_id, exc.reason, now)
+        raise
+    result = store.sync(user_id, items, now)
+    if result.suspect:
+        store.feed_failed(user_id, "dropped", now)
+    else:
+        store.feed_ok(user_id)
+    return result
 
 
 class SubmissionSource(Protocol):
@@ -143,7 +157,11 @@ def run_sync_job(store: Store, user_id: int, feed_source: str, tz: str,
 
     now = now or datetime.now(ZoneInfo(tz))
     first_sync = store.count_deliverables(user_id) == 0
-    result = sync_user(store, user_id, feed_source, tz, now)
+    try:
+        result = sync_user(store, user_id, feed_source, tz, now)
+    except FeedError:
+        plan_reminders(store, user_id, now)  # known deadlines still need their reminders
+        raise
 
     # Don't alert about all ~100 existing deadlines on the very first sync.
     if not first_sync:

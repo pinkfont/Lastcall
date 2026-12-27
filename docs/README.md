@@ -125,6 +125,7 @@ were actual deliverables**. The parser deals with:
 | Old semesters stay in the feed | Only upcoming items are reported |
 | Feed can't tell whether you've submitted | Checked via your own POLITEMall session (see below), plus manual `done` / `undo` |
 | Lecturers change or delete deadlines | Detected by event UID and reported on sync |
+| The feed breaks and most deadlines vanish at once | Treated as a fault: nothing is removed, and the bot warns you |
 
 ## REST API
 
@@ -189,6 +190,8 @@ Four buttons are pinned under the chat; less-used actions are `/` commands, list
 - Alerts (8 AM 3 days before / day before / on the day, plus new, moved and
   ✅ submitted deadlines): whatever comes up at once arrives as one message grouped by
   type, with 🔗 Open-in-POLITEMall buttons only for work that's still to do
+- If the feed keeps failing (3 syncs in a row, over at least 2 hours), the bot says so once,
+  with what to do, then stays quiet until it recovers
 - **Private:** the first chat to send `/start` becomes the owner; everyone else is
   refused. New owners are offered module renaming as part of onboarding
 

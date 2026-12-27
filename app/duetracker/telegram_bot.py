@@ -109,6 +109,23 @@ LAPTOP_QUIET_WARNING = ("💤 I haven't heard from your laptop in over 2 days, s
 EXPIRED_WARNING = ("⚠️ Your POLITEMall login has expired, so I can't see your submissions. "
                    "On your laptop, double-click <b>login</b> and sign in again.")
 
+# Warn about the feed after this many failed syncs in a row, spread over at least this long.
+FEED_FAILS, FEED_HOURS = 3, 2
+FEED_WARNINGS = {
+    "link": ("⚠️ I haven't been able to read your POLITEMall calendar since {since}, so new or moved "
+             "deadlines may be missing.\n\nYour feed link has probably changed. In POLITEMall, open "
+             "<b>Calendar &gt; Subscribe</b>, copy the link into FEED_URL in {file}, then restart {app}."),
+    "unreachable": ("⚠️ POLITEMall hasn't been answering since {since}, so new or moved deadlines may be "
+                    "missing. I'll keep trying; there's nothing you need to do."),
+    "unreadable": ("⚠️ I haven't been able to understand your POLITEMall calendar since {since}, so new or "
+                   "moved deadlines may be missing. POLITEMall may have changed its format, and Lastcall "
+                   "may need an update."),
+    "dropped": ("⚠️ Most of your upcoming deadlines have been missing from your POLITEMall calendar since "
+                "{since}. I've kept them in case that's a fault, so check POLITEMall for changes.\n\n"
+                "If they really were deleted, use /complete to clear them, or /modules to switch off a "
+                "module you've left."),
+}
+
 
 # ---- thin HTTP clients ---------------------------------------------------------
 
@@ -188,6 +205,9 @@ class DuetrackerAPI:
 
     async def status(self):
         return await self._req("GET", "/status")
+
+    async def feed_warned(self):
+        return await self._req("POST", "/status/feed/ack")
 
     async def modules(self):
         return await self._req("GET", "/modules")
@@ -639,6 +659,36 @@ class Bot:
             elif quiet <= LAPTOP_QUIET_HOURS:
                 self.warned_quiet = False
 
+    async def _feed_problem(self) -> tuple[dict | None, str]:
+        """The feed's health if it's been failing long enough to mention, and the server mode."""
+        status = await self.api.status()
+        feed = status.get("feed")
+        if not feed or feed["warned"] or feed["fails"] < FEED_FAILS:
+            return None, status["mode"]
+        hours = (self.now() - datetime.fromisoformat(feed["since"])).total_seconds() / 3600
+        return (feed if hours >= FEED_HOURS else None), status["mode"]
+
+    async def warn_if_feed_broken(self) -> None:
+        """Tell the owner once when syncs keep failing, so old deadlines don't look current."""
+        if self.owner is None:
+            return
+        feed, mode = await self._feed_problem()
+        if feed and feed["reason"] == "unreachable":
+            # Perhaps only this machine was offline and has just reconnected: try once more first.
+            try:
+                await self.api.sync()
+            except httpx.HTTPError:
+                pass
+            feed, mode = await self._feed_problem()
+        if not feed:
+            return
+        since = datetime.fromisoformat(feed["since"]).astimezone(self.tz)
+        remote = mode == "remote"
+        await self.tg.send(self.owner, FEED_WARNINGS[feed["reason"]].format(
+            since=fmt_when(since), file="deploy/server.env" if remote else "config/.env",
+            app="Lastcall on the server" if remote else "<b>serve</b>"))
+        await self.api.feed_warned()
+
     async def deliver_notifications(self) -> int:
         if self.owner is None:
             return 0
@@ -705,6 +755,7 @@ class Bot:
                     await self.load_owner()
                 sent = await self.deliver_notifications()
                 await self.warn_if_login_expired()
+                await self.warn_if_feed_broken()
                 if sent:
                     log.info("sent %d notification(s)", sent)
             except asyncio.CancelledError:

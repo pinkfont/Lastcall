@@ -64,11 +64,19 @@ class SyncOut(BaseModel):
     gist: str = "off"              # GitHub Gist upload: ok | off | what went wrong
 
 
+class FeedHealth(BaseModel):
+    fails: int                     # failed syncs in a row
+    since: datetime
+    reason: str                    # link | unreachable | unreadable | dropped (most deadlines vanished)
+    warned: str | None             # the reason the bot last told the owner about
+
+
 class StatusOut(BaseModel):
     last_sync: datetime | None
     submission_check: str          # ok | expired | not_logged_in | error | waiting_for_laptop | off
     mode: str = "local"            # local: this machine checks POLITEMall; remote: a laptop pushes
     last_push: datetime | None = None  # remote mode: when the laptop last reported
+    feed: FeedHealth | None = None     # None while the calendar feed works
 
 
 class ModuleOut(BaseModel):
@@ -389,15 +397,22 @@ def create_app(settings: Settings | None = None, run_scheduler: bool = True,
         return {"acked": ann_id}
 
     @app.get("/status", response_model=StatusOut, dependencies=protected)
-    def get_status(store: Store = Depends(store_dep)):
-        """Last sync time and whether the POLITEMall submission check is working."""
+    def get_status(store: Store = Depends(store_dep), user_id: int = Depends(user_dep)):
+        """Last sync time, and whether the feed and the POLITEMall submission check are working."""
+        feed = store.feed_health(user_id)
         if settings.submission_check == "remote":
             pushed = store.get_meta("laptop_last_push")
             return StatusOut(last_sync=status["last_sync"],
                              submission_check=store.get_meta("laptop_status") or "waiting_for_laptop",
                              mode="remote",
-                             last_push=datetime.fromisoformat(pushed) if pushed else None)
-        return StatusOut(**status, mode=settings.submission_check)
+                             last_push=datetime.fromisoformat(pushed) if pushed else None, feed=feed)
+        return StatusOut(**status, mode=settings.submission_check, feed=feed)
+
+    @app.post("/status/feed/ack", dependencies=protected)
+    def ack_feed_warning(store: Store = Depends(store_dep), user_id: int = Depends(user_dep)):
+        """The bot has warned the owner about the feed; don't repeat it until the feed recovers."""
+        store.feed_warned(user_id)
+        return {"acked": True}
 
     @app.get("/telegram/owner", dependencies=protected)
     def telegram_owner(store: Store = Depends(store_dep), user_id: int = Depends(user_dep)):

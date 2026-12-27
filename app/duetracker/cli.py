@@ -125,7 +125,10 @@ def main(argv: list[str] | None = None) -> int:
                       f"{old:%d %b %H:%M} -> {item.due_at:%d %b %H:%M}")
             for title in result.removed:
                 print(f"  REMOVED    {title}")
-            if not (result.new or result.rescheduled or result.removed):
+            if result.suspect:
+                print("  WARNING    Most of your upcoming deadlines are missing from the feed. "
+                      "Kept them in case POLITEMall is at fault.")
+            elif not (result.new or result.rescheduled or result.removed):
                 print("  No changes.")
             check = "off"
             if not args.no_submissions:
