@@ -1,5 +1,7 @@
 # Lastcall
 
+[![tests](https://github.com/pinkfont/lastcall/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/pinkfont/lastcall/actions/workflows/tests.yml)
+
 **Never miss a POLITEMall deadline.**
 
 A deadline tracker for Singapore polytechnic students. It pulls your deliverables
@@ -91,7 +93,7 @@ REST API (`/d2l/api/...`) with your logged-in session, so Lastcall does too:
 
 - `login` opens a real browser; you sign in yourself (2FA included). Only the
   session cookies are saved locally (`.session/`, git-ignored). No password is stored.
-- On each sync (the scheduler's, `/sync` in Telegram, or `due`), a headless browser asks
+- On each sync (the scheduler's, `/sync` in Telegram, or `due.bat`), a headless browser asks
   `/dropbox/folders/{folderId}/submissions/mysubmissions/` for each assignment and ticks
   it off if there's a submission (`done_source = 'auto'`).
 - Quizzes: the attempts API is blocked for students, so Lastcall reads each course's
@@ -174,7 +176,7 @@ Four buttons are pinned under the chat; less-used actions are `/` commands, list
 | 📋 Due · 📅 Due 30 | Clean list for the next 7 / 30 days (Due 30 also lists 📌 items with no deadline) |
 | 🔄 Sync | Fetch from POLITEMall (and check submissions), then show the fresh list |
 | ☰ More | Lists the commands below |
-| `/history` | Last 14 days: ✅ done (auto / manual) · ❌ not submitted · ⚪ not tracked (e-learning etc.) |
+| `/history` | Last 14 days: ✅ done (auto / manual) · ❌ not done · ⚪ not checked automatically |
 | `/complete` · `/undo` | Pick an item from a short list |
 | `/rename` | Show "Database" instead of "C207" everywhere |
 | `/modules` | Switch modules on/off, or add one Lastcall missed |
@@ -276,7 +278,8 @@ python -m pytest
 ```
 
 Tests use `tests/sample_feed.ics`, a made-up feed that reproduces each messy case
-above. No real student data is committed.
+above. No real student data is committed. GitHub Actions runs them on every push to
+`main` and every pull request, on Python 3.12 and 3.14.
 
 ## Roadmap
 

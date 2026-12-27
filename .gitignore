@@ -18,3 +18,6 @@ venv/
 
 # server settings (deploy/)
 deploy/server.env
+
+# private handoff notes for Claude Code
+CONTEXT*.md
